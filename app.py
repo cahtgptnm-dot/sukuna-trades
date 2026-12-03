@@ -74,6 +74,14 @@ DEFAULT_WATCHLIST = {
     "DIA": "Dow Jones ETF",
     "IWM": "Russell 2000 ETF",
 }
+_env_default = os.environ.get("DEFAULT_WATCHLIST", "").strip()
+if _env_default:
+    # A small host can seed a shorter starting list, e.g. DEFAULT_WATCHLIST="NVDA,AAPL".
+    _known = dict(DEFAULT_WATCHLIST)
+    DEFAULT_WATCHLIST = {
+        s.strip().upper(): _known.get(s.strip().upper(), s.strip().upper())
+        for s in _env_default.split(",") if s.strip()
+    }
 MAX_WATCHLIST = 30
 
 # Scan speed. The model is small and each forecast is a chain of short ops, so a
