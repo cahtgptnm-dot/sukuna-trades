@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: sukuna-trades
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements-lite.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: MODEL_THREADS
+        value: "1"
+      - key: ALERT_STATE_DIR
+        value: /tmp/state
+      - key: APP_ACCESS_TOKEN
+        sync: false

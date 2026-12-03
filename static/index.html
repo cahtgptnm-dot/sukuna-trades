@@ -1,0 +1,1089 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0f14">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Signals">
+<title>Kronos Signals</title>
+<link rel="manifest" href="/static/manifest.json">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<link rel="icon" href="/static/icons/icon-192.png" type="image/png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@500&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js"></script>
+<style>
+:root{
+  --bg:#0b0f14; --panel:#131a22; --panel2:#172029; --line:#222d39; --text:#e6edf5; --muted:#8595a6;
+  --up:#4cc2a8; --down:#e8665d; --flat:#8f9aa8; --fc:#e9b949;
+  color-scheme:dark;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--text);
+  font-family:"IBM Plex Sans",system-ui,-apple-system,sans-serif;
+  -webkit-font-smoothing:antialiased}
+body{min-height:100dvh;padding-bottom:calc(72px + env(safe-area-inset-bottom))}
+.appbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:12px;
+  padding:calc(10px + env(safe-area-inset-top)) 16px 10px;
+  background:rgba(11,15,20,.92);backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
+.brand{font-size:17px;font-weight:600;letter-spacing:-.01em;line-height:1.2}
+.brand span{color:var(--fc)}
+.appbar .meta{margin-top:2px;font-size:11.5px;color:var(--muted)}
+#refresh{margin-left:8px;width:40px;height:40px;flex:0 0 auto;border-radius:20px;
+  border:1px solid var(--line);background:var(--panel);color:var(--text);font-size:17px;
+  cursor:pointer;display:grid;place-items:center}
+#refresh.busy{animation:spin 1s linear infinite}
+#alertsBtn{margin-left:auto;width:40px;height:40px;flex:0 0 auto;border-radius:20px;
+  border:1px solid var(--line);background:var(--panel);color:var(--muted);cursor:pointer;
+  display:grid;place-items:center;transition:color .15s,border-color .15s}
+#alertsBtn svg{stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+#alertsBtn.on{color:var(--fc);border-color:rgba(233,185,73,.55)}
+#alertsBtn.pulse{animation:pulse 1.6s ease-in-out infinite}
+@keyframes pulse{50%{box-shadow:0 0 0 6px rgba(233,185,73,.12)}}
+@keyframes spin{to{transform:rotate(360deg)}}
+.wrap{max-width:560px;margin:0 auto;padding:0 14px}
+.chiprow{display:flex;gap:8px;overflow-x:auto;padding:12px 14px 4px;scrollbar-width:none;
+  max-width:560px;margin:0 auto}
+.chiprow::-webkit-scrollbar{display:none}
+.chip{flex:0 0 auto;padding:7px 14px;border-radius:999px;border:1px solid var(--line);
+  background:var(--panel);color:var(--muted);font-size:13px;cursor:pointer;white-space:nowrap}
+.chip.active{border-color:var(--fc);color:#1b1503;background:var(--fc);font-weight:600}
+.view{display:block}
+.view.hidden{display:none}
+.hidden{display:none !important}
+section{animation:fade .18s ease}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:16px;margin:12px 0}
+.hero{position:relative;overflow:hidden}
+.hero::after{content:"";position:absolute;inset:0 0 auto;height:3px}
+.hero.call::after{background:var(--up)} .hero.put::after{background:var(--down)}
+.hero.wait::after{background:var(--flat)}
+.hero-top{display:flex;align-items:center;gap:8px;margin-bottom:10px}
+.pill{font-size:12px;font-weight:600;letter-spacing:.06em;padding:5px 10px;border-radius:8px}
+.pill.call{background:rgba(76,194,168,.16);color:var(--up)}
+.pill.put{background:rgba(232,102,93,.16);color:var(--down)}
+.pill.wait{background:rgba(143,154,168,.16);color:var(--flat)}
+.conf{margin-left:auto;font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.hero h2{margin:0;font-size:22px;font-weight:600;letter-spacing:-.02em}
+.hero h2 small{font-size:13px;font-weight:400;color:var(--muted);margin-left:6px}
+.price{font-family:"IBM Plex Mono",ui-monospace,monospace;font-size:28px;margin-top:6px;letter-spacing:-.03em}
+.price span{font-family:"IBM Plex Sans",sans-serif;font-size:14px;margin-left:8px}
+.up{color:var(--up)} .down{color:var(--down)} .muted{color:var(--muted)}
+.plan{margin:10px 0 0;font-size:14px;line-height:1.5;color:#cfdae6}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:1px;margin:14px -16px 0;
+  background:var(--line);border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.grid div{background:var(--panel);padding:11px 16px}
+.grid span,.kv span{display:block;font-size:11.5px;color:var(--muted);margin-bottom:3px}
+.grid b,.kv b{font-family:"IBM Plex Mono",ui-monospace,monospace;font-weight:500;font-size:15px}
+.kv{margin-top:6px}
+.kv div{display:flex;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px dashed var(--line);font-size:13px}
+.kv div:last-child{border-bottom:0}
+.kv b{font-size:13px;text-align:right}
+.checks{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
+.checkshead{font-size:11px;letter-spacing:.07em;text-transform:uppercase;color:var(--muted);margin-bottom:5px}
+.chk{display:flex;align-items:baseline;gap:8px;font-size:12.5px;padding:3px 0}
+.chk span{flex:1;min-width:0;color:var(--muted)}
+.chk b{font-family:"IBM Plex Mono",ui-monospace,monospace;font-weight:500;font-size:12.5px;color:var(--text)}
+.chk i{font-style:normal;font-size:11.5px;color:var(--muted);width:62px;text-align:right}
+.chk.pass span{color:#9ed8c9}
+.chk.pass b{color:var(--up)}
+.chk.fail b{color:var(--muted)}
+.tap{margin-top:12px;width:100%;padding:12px;border-radius:12px;border:1px solid var(--line);
+  background:var(--panel2);color:var(--text);font:inherit;font-size:14px;cursor:pointer}
+.row{display:flex;align-items:center;gap:10px;padding:13px 14px;margin:8px 0;border-radius:14px;
+  border:1px solid var(--line);background:var(--panel);cursor:pointer}
+.row .sym{font-weight:600;font-size:15px}
+.row .nm{font-size:11.5px;color:var(--muted);margin-top:1px}
+.row .mid{margin-left:auto;text-align:right;font-size:12.5px;color:var(--muted);line-height:1.45}
+.row .mid b{color:var(--text);font-family:"IBM Plex Mono",monospace;font-weight:500;font-size:13px}
+.row .arrow{color:var(--muted);font-size:16px;padding-left:4px}
+.sectionhead{display:flex;align-items:baseline;justify-content:space-between;margin:20px 2px 8px}
+.sectionhead h3{margin:0;font-size:13px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.sectionhead small{font-size:11.5px;color:var(--muted)}
+.sectionhead h3 small{text-transform:none;letter-spacing:0;font-weight:400;margin-left:4px}
+.minibtn{padding:6px 12px;border-radius:999px;border:1px solid var(--line);background:var(--panel);
+  color:var(--text);font:inherit;font-size:12px;cursor:pointer}
+.minibtn.on{border-color:var(--fc);color:var(--fc)}
+.minibtn:disabled{opacity:.55;cursor:wait}
+.wlAdd{display:flex;gap:8px}
+.wlAdd input{flex:1;min-width:0;font:inherit;font-size:14px;color:var(--text);background:var(--panel2);
+  border:1px solid var(--line);border-radius:10px;padding:10px 12px;text-transform:uppercase;letter-spacing:.03em}
+.wlAdd input:focus{outline:2px solid rgba(233,185,73,.5);outline-offset:1px}
+.budgetcard{display:flex;flex-direction:column;gap:4px}
+.budgetcard .blabel{font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.07em}
+.budgetrow{display:flex;align-items:baseline;gap:6px}
+.budgetrow .cur{font-size:22px;font-weight:700;color:var(--muted)}
+.budgetrow input{flex:1;min-width:0;font:inherit;font-size:22px;font-weight:700;color:var(--text);
+  background:transparent;border:0;border-bottom:1px solid var(--line);padding:4px 2px}
+.budgetrow input:focus{outline:none;border-bottom-color:var(--fc)}
+.budgetrow input::placeholder{color:var(--muted);font-weight:400}
+.wlchips{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.wlchip{display:inline-flex;align-items:center;gap:6px;padding:7px 8px 7px 11px;border-radius:999px;
+  border:1px solid var(--line);background:var(--panel2);font-size:13px;
+  font-family:"IBM Plex Mono",ui-monospace,monospace}
+.wlchip button{border:0;background:none;color:var(--muted);font-size:16px;line-height:1;cursor:pointer;
+  padding:0 2px 0 4px;min-width:24px;min-height:24px}
+#chartBox{position:relative;height:min(52dvh,380px);min-height:260px;border:1px solid var(--line);
+  border-radius:16px;overflow:hidden;background:var(--panel);margin-top:8px}
+#chartMsg{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px;
+  font-size:13.5px;color:var(--muted);line-height:1.55;background:var(--panel);z-index:2}
+#chartMsg.err{color:var(--down)}
+#chartMsg.hide{display:none}
+.legend{display:flex;flex-wrap:wrap;gap:14px;font-size:12px;color:var(--muted);margin:10px 2px}
+.legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px}
+.pred{width:100%;border-collapse:collapse;font-size:13px;margin-top:6px}
+.pred th{text-align:right;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);
+  font-weight:500;padding:8px 0 8px 10px;border-bottom:1px solid var(--line)}
+.pred th:first-child,.pred td:first-child{text-align:left;padding-left:2px}
+.pred td{padding:9px 0 9px 10px;border-bottom:1px solid rgba(34,45,57,.65);text-align:right;
+  font-family:"IBM Plex Mono",monospace;font-variant-numeric:tabular-nums}
+.pred td:first-child{font-family:"IBM Plex Sans",sans-serif;color:#c3d0dd}
+.pred tr:last-child td{border-bottom:0}
+.pred .band{font-family:"IBM Plex Sans",sans-serif;color:var(--muted);font-size:12px}
+.why{margin:14px 0 0;padding:0;list-style:none;font-size:13px;line-height:1.55;color:#c3d0dd}
+.why li{position:relative;padding-left:16px;margin-bottom:8px}
+.why li::before{content:"";position:absolute;left:0;top:7px;width:6px;height:6px;border-radius:3px;background:var(--fc)}
+.note{font-size:12px;line-height:1.6;color:var(--muted);margin:10px 0}
+.tabbar{position:fixed;left:0;right:0;bottom:0;z-index:30;display:flex;
+  padding:6px 8px calc(6px + env(safe-area-inset-bottom));
+  background:rgba(11,15,20,.96);backdrop-filter:blur(14px);border-top:1px solid var(--line)}
+.tabbar button{flex:1;border:0;background:none;color:var(--muted);font:inherit;font-size:11.5px;
+  display:flex;flex-direction:column;align-items:center;gap:3px;padding:7px 0;cursor:pointer}
+.tabbar button svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.7;
+  stroke-linecap:round;stroke-linejoin:round}
+.tabbar button.active{color:var(--fc)}
+.errtext{color:var(--down);font-size:13px;line-height:1.55}
+</style>
+</head>
+<body>
+
+<header class="appbar">
+  <div>
+    <div class="brand">Kronos <span>Signals</span></div>
+    <div class="meta" id="meta">Scanning stocks…</div>
+  </div>
+  <button id="alertsBtn" aria-label="Signal alerts" title="Signal alerts">
+    <svg viewBox="0 0 24 24" width="19" height="19"><path d="M6 9a6 6 0 1112 0c0 4 1.5 5.5 1.5 5.5h-15S6 13 6 9z"/><path d="M10 18a2 2 0 004 0"/></svg>
+  </button>
+  <button id="refresh" aria-label="Refresh signals">↻</button>
+</header>
+
+<div class="chiprow" id="intervalChips">
+  <button class="chip" data-interval="15m">15 min</button>
+  <button class="chip active" data-interval="1h">1 hour</button>
+  <button class="chip" data-interval="1d">1 day</button>
+</div>
+
+<main class="wrap">
+  <section id="view-today">
+    <div class="card budgetcard">
+      <div class="blabel">Money to spend</div>
+      <div class="budgetrow">
+        <span class="cur">$</span>
+        <input id="budgetInput" type="number" inputmode="decimal" min="0" step="10" placeholder="0"
+               autocomplete="off" aria-label="How much you are willing to spend">
+      </div>
+      <p class="note" id="budgetNote" style="margin:6px 0 0">Enter an amount and every signal shows how many contracts fit at the estimated cost.</p>
+      <p class="note" style="margin:4px 0 0;opacity:.8">Buying an option can lose no more than the premium paid, so that total is your max loss.</p>
+    </div>
+    <div class="chiprow" id="expiryChips" style="padding:4px 0 2px;max-width:none">
+      <span style="font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.07em;align-self:center;margin-right:2px">Expiry</span>
+      <button class="chip" data-expiry="nearest">Nearest</button>
+      <button class="chip" data-expiry="2w">+2 weeks</button>
+      <button class="chip" data-expiry="1m">+1 month</button>
+      <button class="chip" data-expiry="3m">+3 months</button>
+    </div>
+    <div id="hero"><div class="card"><p class="note">Reading the market…</p></div></div>
+    <div class="sectionhead">
+      <h3>Watchlist <small id="wlCount"></small></h3>
+      <button id="wlToggle" class="minibtn">Edit</button>
+    </div>
+
+    <div id="wlEditor" class="card hidden">
+      <div class="wlAdd">
+        <input id="wlInput" placeholder="Ticker, e.g. BA or BTC-USD" autocomplete="off"
+               autocapitalize="characters" spellcheck="false" aria-label="Ticker to add">
+        <button id="wlAdd" class="minibtn on">Add</button>
+      </div>
+      <p class="note" id="wlMsg" style="margin:10px 0 0">Any Yahoo ticker works — it is checked with the market data before it is added.</p>
+      <div id="wlChips" class="wlchips"></div>
+    </div>
+
+    <div id="list"></div>
+  </section>
+
+  <section id="view-chart" class="hidden">
+    <div class="chiprow" id="symbolChips" style="padding-left:0;padding-right:0"></div>
+    <div id="chartBox"><div id="chartMsg">Pick a stock to see its forecast.</div></div>
+    <div class="legend">
+      <span><i style="background:var(--up)"></i>Actual</span>
+      <span><i style="background:var(--fc)"></i>Predicted</span>
+      <span><i style="border:1px dashed var(--fc)"></i>Likely range</span>
+    </div>
+    <div id="chartSummary"></div>
+    <div class="card" style="padding:14px 16px 4px">
+      <div class="sectionhead" style="margin:0 0 4px"><h3>Every predicted candle</h3><small id="predCount"></small></div>
+      <table class="pred" id="predTable"></table>
+    </div>
+  </section>
+
+  <section id="view-test" class="hidden">
+    <div class="card">
+      <div class="sectionhead" style="margin:0 0 6px"><h3>Scoreboard</h3><small id="sbMeta">—</small></div>
+      <p class="note" style="margin:0 0 10px">How each ticker's signals have actually done. <b>Keep</b> is 60%+ right and better than just holding it, <b>drop</b> is 45% or less. Tap a row to backtest that ticker again. <b>Δ</b> and <b>θ</b> are the average greeks of the trades it called, at entry; θ is what one calendar day of waiting took off each contract.</p>
+      <button class="tap" id="sbRun">Score the whole watchlist</button>
+      <p class="note" id="sbNote" style="margin:10px 0 0">Highest hit rate first.</p>
+      <div id="sbRows" style="margin-top:12px"></div>
+    </div>
+
+    <div class="card">
+      <h2 style="margin:0 0 6px;font-size:18px">Was it right?</h2>
+      <p class="note" style="margin-top:0">Replays past windows on the timeframe picked at the top: what the app would have called then, and what the price actually did over the following 24 candles. A stop counts before a target inside the same candle.</p>
+      <div class="chiprow" id="btSymbols" style="padding:6px 0 12px;max-width:none"></div>
+      <button class="tap" id="btRun">Run backtest</button>
+      <p class="note" id="btStatus" style="margin-bottom:0">Pick a ticker, then run. Twelve windows takes about a minute on CPU.</p>
+    </div>
+    <div id="btResult"></div>
+  </section>
+
+  <section id="view-guide" class="hidden">
+    <div class="card">
+      <h2 style="margin:0 0 6px;font-size:18px">How it decides CALL, PUT or WAIT</h2>
+      <p class="note" style="margin-top:0">The model simulates several future paths. From them the app measures six things, and it only calls a trade when <b>all six</b> pass:</p>
+      <ul class="why">
+        <li><b>Setup strength</b> — blended score of path agreement and move-vs-noise. Needs <b>70+</b>.</li>
+        <li><b>Paths agreeing</b> — share of simulations finishing the same way. Needs <b>70%+</b>.</li>
+        <li><b>Expected move</b> — predicted % change across the whole horizon. Needs <b>0.50%+</b>.</li>
+        <li><b>Edge vs noise</b> — expected move divided by a normal horizon-sized move. Needs <b>0.35×+</b>.</li>
+        <li><b>Trend</b> — the 20-candle EMA must agree: up for CALL, down for PUT.</li>
+        <li><b>Reward / risk</b> — target distance against the 1.5× ATR stop. Needs <b>1.3×+</b>.</li>
+      </ul>
+      <p class="note" style="margin-bottom:0">Fail any one and the answer is <b>WAIT</b>, with the failing checks shown on the card. That is deliberate: fewer, stronger calls instead of a signal on everything.</p>
+    </div>
+
+    <div class="card">
+      <h2 style="margin:0 0 6px;font-size:18px">How to read a signal</h2>
+      <ul class="why">
+        <li><b>CALL</b> means the model expects the price to rise — buy a call option. <b>PUT</b> means it expects a fall.</li>
+        <li><b>Confidence</b> combines how often the simulated paths finished higher with how big the move is against normal volatility.</li>
+        <li><b>Entry</b> is the price to buy near. <b>Target</b> is where the model expects the move to end. <b>Stop</b> is 1.5× the average candle range away.</li>
+        <li><b>Contract + expiry</b> picks the nearest sensible strike and the first Friday after the forecast window ends.</li>
+        <li><b>Enter by / Exit by</b> are the exact dates and times the forecast covers. After that, run a fresh scan.</li>
+        <li><b>Premium / cost</b> is an estimate: the app prices the suggested strike with Black-Scholes using the model's own volatility. One contract covers 100 shares, so cost = premium × 100. Real quotes add a spread.</li>
+        <li><b>Delta</b> is how much the premium moves for each $1 the stock moves. 0.45 means about 45 cents, or $45 on a contract. A call's delta is 0 to 1, a put's 0 to −1; nearer 1 means it tracks the stock almost one-for-one.</li>
+        <li><b>Theta</b> is the cost of time: how much value one calendar day of waiting removes. It is negative for anything you bought, and it bites hardest in the last week before expiry and when the option is at the money.</li>
+        <li><b>Max loss</b> is the premium you paid — the contracts that fit your budget times the cost of one. Buying an option cannot lose more than that, unlike selling one.</li>
+        <li><b>Expiry</b> chips at the top change how far out the contract expires. The nearest Friday is cheapest but decays fastest; +1 month or +3 months costs more premium and moves less for each $1 of stock, but loses far less to time each day.</li>
+        <li><b>WAIT</b> means the forecast and the trend disagree — the honest answer is no trade.</li>
+      </ul>
+      <p class="note">The app re-scans every 5 minutes on its own. Forecasts are statistical estimates, not financial advice: they cannot see news, earnings or liquidity shocks. The likely-range band is more trustworthy than the single target line.</p>
+      <p class="note" id="engineNote"></p>
+    </div>
+
+    <div class="card">
+      <h2 style="margin:0 0 6px;font-size:18px">Automatic alerts</h2>
+      <p class="note" id="alertsStatus">Checking alert settings…</p>
+      <p class="note" id="alertsRule">An alert only fires when a stock <b>flips direction</b> — CALL to PUT or PUT to CALL. A signal that stays the same, or drops back to WAIT, stays quiet.</p>
+      <button class="tap" id="enableAlerts">Turn on alerts</button>
+      <button class="tap" id="testAlerts">Send a test notification</button>
+      <button class="tap" id="checkAlerts">Check for new signals now</button>
+    <button class="tap hidden" id="installBtn" onclick="installApp()">Install as an app on this phone</button>
+      <p class="note" style="margin-bottom:0">The server checks on its own timer, so a notification arrives even when the app is closed. On iPhone this needs the app added to your home screen first (Share → Add to Home Screen).</p>
+      <div id="alertFeed"></div>
+    </div>
+  </section>
+</main>
+
+<nav class="tabbar">
+  <button data-tab="today" class="active">
+    <svg viewBox="0 0 24 24"><path d="M4 17l5-5 3 3 6-7"/><path d="M4 20h16"/></svg>
+    Signals
+  </button>
+  <button data-tab="chart">
+    <svg viewBox="0 0 24 24"><path d="M7 4v16M17 4v16"/><rect x="4.5" y="9" width="5" height="6" rx="1"/><rect x="14.5" y="6" width="5" height="8" rx="1"/></svg>
+    Chart
+  </button>
+  <button data-tab="test">
+    <svg viewBox="0 0 24 24"><path d="M4 19V5"/><path d="M4 19h16"/><path d="M8 15l3-4 3 2 4-6"/><circle cx="18" cy="7" r="1.6"/></svg>
+    Test
+  </button>
+  <button data-tab="guide">
+    <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5"/><path d="M12 8h.01"/></svg>
+    How
+  </button>
+</nav>
+
+<script>
+const state = {interval:'1h', items:[], detail:null, symbol:null, timer:null, charts:{},
+  budget: Number(localStorage.getItem('kronos-budget')) || 0, best: null};
+
+/* ---------- install as app ---------- */
+let deferredInstall = null;
+window.addEventListener('beforeinstallprompt', e => {
+  e.preventDefault();
+  deferredInstall = e;
+  const btn = document.getElementById('installBtn');
+  if (btn) btn.classList.remove('hidden');
+});
+window.addEventListener('appinstalled', () => {
+  deferredInstall = null;
+  const btn = document.getElementById('installBtn');
+  if (btn) btn.classList.add('hidden');
+});
+async function installApp(){
+  if(!deferredInstall) return;
+  deferredInstall.prompt();
+  const {outcome} = await deferredInstall.userChoice;
+  deferredInstall = null;
+  const btn = document.getElementById('installBtn');
+  if (btn) btn.classList.add('hidden');
+}
+const $ = s => document.querySelector(s);
+const money = n => n.toLocaleString(undefined,{minimumFractionDigits:2, maximumFractionDigits:n < 10 ? 4 : 2});
+const pct = n => (n >= 0 ? '+' : '') + n.toFixed(2) + '%';
+const dirClass = n => n >= 0 ? 'up' : 'down';
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+const shortMoney = v => '$' + Math.round(v).toLocaleString();
+
+function contractsFor(option){
+  if(!state.budget || !option || !option.contract_cost) return null;
+  const n = Math.floor(state.budget / option.contract_cost);
+  return {n, total: n * option.contract_cost};
+}
+
+function fitLabel(option){
+  const f = contractsFor(option);
+  if(!f) return '$' + Math.round(option.contract_cost) + '/contract';
+  if(f.n < 1) return 'over budget · ' + shortMoney(option.contract_cost) + ' each';
+  return `${f.n} × ${shortMoney(option.contract_cost)} · max loss ${shortMoney(f.total)}`;
+}
+
+function renderBudgetNote(){
+  const note = $('#budgetNote');
+  if(!note) return;
+  const priced = state.items.filter(i => i.option);
+  if(!state.budget){
+    note.textContent = 'Enter an amount and every signal shows how many contracts fit at the estimated cost.';
+    return;
+  }
+  if(!priced.length){
+    note.textContent = 'No priced contracts in this scan — no CALL or PUT was strong enough.';
+    return;
+  }
+  const cheapest = list => list.reduce((a, b) => a.option.contract_cost <= b.option.contract_cost ? a : b);
+  const fits = priced.filter(i => i.option.contract_cost <= state.budget);
+  if(!fits.length){
+    note.textContent = `Nothing fits ${shortMoney(state.budget)} — the cheapest is ${cheapest(priced).symbol} at ${shortMoney(cheapest(priced).option.contract_cost)} per contract.`;
+    return;
+  }
+      const c = cheapest(fits);
+    const most = Math.floor(state.budget / c.option.contract_cost) * c.option.contract_cost;
+    note.textContent = `${fits.length} of ${priced.length} priced signals fit ${shortMoney(state.budget)} — cheapest is ${c.symbol} at ${shortMoney(c.option.contract_cost)} per contract, and the most you could lose on it is ${shortMoney(most)}.`;
+}
+
+function stamp(iso){
+  const d = new Date(iso);
+  return d.toLocaleString(undefined,{weekday:'short',day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'});
+}
+function candleTime(sec){
+  return new Date(sec*1000).toLocaleString(undefined,{weekday:'short',hour:'2-digit',minute:'2-digit'});
+}
+
+/* ---------- rendering ---------- */
+
+function renderHero(item){
+  if(!item){
+    $('#hero').innerHTML = '<div class="card"><p class="note">No signals came back. Check the server log, then tap refresh.</p></div>';
+    return;
+  }
+  const cls = item.action === 'CALL' ? 'call' : item.action === 'PUT' ? 'put' : 'wait';
+  const label = item.action === 'WAIT' ? 'NO TRADE' : item.action;
+  const fit = item.option ? contractsFor(item.option) : null;
+  const conf = item.action === 'WAIT' ? 'Waiting for a clearer setup' : item.confidence + '% confidence';
+  $('#hero').innerHTML = `
+  <article class="card hero ${cls}">
+    <div class="hero-top">
+      <span class="pill ${cls}">${label}</span>
+      <span class="conf">${esc(conf)}</span>
+    </div>
+    <h2>${esc(item.symbol)} <small>${esc(item.name)}</small></h2>
+    <div class="price">$${money(item.price)} <span class="${dirClass(item.change_pct)}">${pct(item.change_pct)}</span></div>
+    <p class="plan">${esc(item.plan)}</p>
+    <div class="grid">
+      <div><span>Entry</span><b>$${money(item.entry)}</b></div>
+      <div><span>Target</span><b class="${item.action === 'PUT' ? 'down' : 'up'}">$${money(item.target)}</b></div>
+      <div><span>Stop</span><b class="${item.action === 'PUT' ? 'up' : 'down'}">$${money(item.stop)}</b></div>
+      <div><span>Reward / risk</span><b>${item.rr.toFixed(1)}×</b></div>
+    </div>
+    <div class="kv">
+      <div><span>Contract</span><b>${esc(item.contract)}</b></div>
+      <div><span>Expiry</span><b>${esc(item.expiry_label)}</b></div>
+      ${item.option ? `<div><span>Est. premium</span><b>$${money(item.option.premium)}</b></div>
+      <div><span>Cost per contract</span><b>$${money(item.option.contract_cost)}</b></div>
+      <div><span>Breakeven</span><b>$${money(item.option.breakeven)}</b></div>
+      <div><span>Implied vol</span><b>${item.option.iv_pct}% · ${item.option.days}d</b></div>
+      <div><span>Delta</span><b>${item.option.delta.toFixed(2)} <i style="font-style:normal;opacity:.7">· ${item.option.delta_shares} sh</i></b></div>
+      <div><span>Theta / day</span><b class="down">${item.option.theta < 0 ? '−' : '+'}$${money(Math.abs(item.option.theta_contract))}</b></div>
+      ${fit ? `<div><span>Contract${fit.n === 1 ? '' : 's'} you can buy</span><b class="${fit.n ? 'up' : 'down'}">${fit.n < 1 ? 'none within budget' : fit.n}</b></div>
+      <div><span>Max loss</span><b class="${fit.n ? 'down' : 'muted'}">${fit.n < 1 ? '—' : shortMoney(fit.total)}</b></div>` : ''}` : ''}
+      <div><span>Hold for</span><b>${esc(item.hold)}</b></div>
+      <div><span>Enter by</span><b>${stamp(item.entry_time)}</b></div>
+      <div><span>Exit by</span><b>${stamp(item.exit_time)}</b></div>
+      <div><span>Model</span><b>${esc(item.engine)}</b></div>
+    </div>
+    <div class="checks">
+      <div class="checkshead">Why this ${item.action === 'WAIT' ? 'is a no-trade' : 'is a ' + item.action}</div>
+      ${(item.checks || []).map(c => `<div class="chk ${c.pass ? 'pass' : 'fail'}"><span>${c.pass ? '✓' : '✕'} ${esc(c.label)}</span><b>${esc(c.value)}</b><i>${esc(c.need)}</i></div>`).join('')}
+    </div>
+    ${item.option ? `<p class="note" style="margin:10px 0 0">Priced with Black-Scholes at ${item.option.iv_pct}% implied vol, ${item.option.days} day${item.option.days === 1 ? '' : 's'} to expiry: $${money(item.option.premium_low)}–$${money(item.option.premium_high)} per share, or $${money(item.option.contract_cost_low)}–$${money(item.option.contract_cost_high)} per contract (100 shares).</p>
+    <p class="note" style="margin:6px 0 0">Delta ${item.option.delta.toFixed(2)} means the premium moves about $${money(Math.abs(item.option.delta_shares / 10))} per $0.10 the stock moves (${item.option.delta_shares} shares of exposure). Theta ${item.option.theta < 0 ? '−' : '+'}$${money(Math.abs(item.option.theta_contract))} is what one day of waiting costs a contract.</p>` : ''}
+    <button class="tap" data-open="${esc(item.symbol)}">Chart &amp; every predicted candle →</button>
+  </article>`;
+}
+
+function renderList(items){
+  if(!items.length){ $('#list').innerHTML = ''; return; }
+  $('#list').innerHTML = items.map(it => {
+    const cls = it.action === 'CALL' ? 'call' : it.action === 'PUT' ? 'put' : 'wait';
+    const label = it.action === 'WAIT' ? 'WAIT' : it.action;
+    return `<div class="row" data-open="${esc(it.symbol)}">
+      <span class="pill ${cls}">${label}</span>
+      <div><div class="sym">${esc(it.symbol)}</div><div class="nm">${esc(it.name)}</div></div>
+      <div class="mid"><b>$${money(it.entry)}</b><br>${it.option ? esc(fitLabel(it.option)) : esc(it.hold)}</div>
+      <div class="arrow">›</div>
+    </div>`;
+  }).join('');
+}
+
+function renderSummary(d){
+  const s = d.signal;
+  const move = s.expected_change_pct;
+  $('#chartSummary').innerHTML = `<div class="card">
+    <div class="hero-top">
+      <span class="pill ${s.action === 'CALL' ? 'call' : s.action === 'PUT' ? 'put' : 'wait'}">${s.action === 'WAIT' ? 'NO TRADE' : s.action}</span>
+      <span class="conf">${s.engine}</span>
+    </div>
+    <h2 style="font-size:17px;margin:0">${esc(s.symbol)} forecast: ${pct(move)} to $${money(d.forecast[d.forecast.length-1].close)}</h2>
+    <p class="note" style="margin-bottom:0">${s.horizon_label} · ${(s.prob_up*100).toFixed(0)}% of paths higher · likely finish ${money(s.band_lo)}–${money(s.band_hi)}</p>
+    <ul class="why">${s.rationale.map(r => `<li>${esc(r)}</li>`).join('')}</ul>
+  </div>`;
+}
+
+function renderPredTable(d){
+  const last = d.last_close;
+  const rows = d.forecast.map((c,i) => {
+    const b = d.band[i];
+    return `<tr>
+      <td>${candleTime(c.time)}</td>
+      <td class="${dirClass(c.close-last)}">${money(c.close)}</td>
+      <td class="${dirClass(c.close-last)}">${pct((c.close/last-1)*100)}</td>
+      <td class="band">${money(b.lo)}–${money(b.hi)}</td>
+    </tr>`;
+  }).join('');
+  $('#predTable').innerHTML = `<tr><th>Date &amp; time</th><th>Close</th><th>Move</th><th>Range</th></tr>${rows}`;
+  $('#predCount').textContent = d.forecast.length + ' candles';
+}
+
+/* ---------- chart ---------- */
+
+function css(name){ return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+function drawChart(d){
+  $('#chartMsg').classList.add('hide');
+  const box = $('#chartBox');
+  if(state.charts.main){ state.charts.main.remove(); state.charts.main = null; }
+  const chart = LightweightCharts.createChart(box, {
+    layout:{background:{color:css('--panel')},textColor:css('--muted'),fontFamily:'IBM Plex Sans, sans-serif'},
+    grid:{vertLines:{color:'#1b2430'},horzLines:{color:'#1b2430'}},
+    rightPriceScale:{borderColor:css('--line')},
+    timeScale:{borderColor:css('--line'),timeVisible:true,secondsVisible:false,rightOffset:6},
+    crosshair:{mode:0},
+    handleScale:{axisPressedMouseMove:false},
+    autoSize:true
+  });
+  const hist = chart.addCandlestickSeries({
+    upColor:css('--up'),downColor:css('--down'),borderVisible:false,
+    wickUpColor:css('--up'),wickDownColor:css('--down')
+  });
+  const fc = chart.addCandlestickSeries({
+    upColor:'rgba(233,185,73,.35)',downColor:'rgba(233,185,73,.9)',
+    borderUpColor:css('--fc'),borderDownColor:css('--fc'),
+    wickUpColor:css('--fc'),wickDownColor:css('--fc'),borderVisible:true
+  });
+  const band = {color:css('--fc'),lineWidth:1,lineStyle:2,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false};
+  const hi = chart.addLineSeries(band), lo = chart.addLineSeries(band);
+  hist.setData(d.history);
+  fc.setData(d.forecast);
+  hi.setData(d.band.map(b => ({time:b.time, value:b.hi})));
+  lo.setData(d.band.map(b => ({time:b.time, value:b.lo})));
+  chart.timeScale().fitContent();
+  state.charts.main = chart;
+}
+
+/* ---------- data ---------- */
+
+function showChartMsg(msg, isErr){
+  const m = $('#chartMsg');
+  m.textContent = msg; m.className = isErr ? 'err' : ''; m.style.display = 'grid';
+}
+
+async function openSymbol(symbol){
+  state.symbol = symbol;
+  document.querySelectorAll('#symbolChips .chip').forEach(c =>
+    c.classList.toggle('active', c.dataset.symbol === symbol));
+  setTab('chart');
+  showChartMsg('Running the model for ' + symbol + '…');
+  $('#chartSummary').innerHTML = '';
+  $('#predTable').innerHTML = '';
+  $('#predCount').textContent = '';
+  try{
+    const q = new URLSearchParams({symbol, interval:state.interval, samples:5});
+    const r = await fetch('/api/forecast?' + q);
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || 'Request failed');
+    state.detail = d;
+    drawChart(d);
+    renderSummary(d);
+    renderPredTable(d);
+  }catch(e){
+    showChartMsg('Could not build the forecast: ' + e.message, true);
+  }
+}
+
+async function load(){
+  const btn = $('#refresh');
+  btn.classList.add('busy'); btn.disabled = true;
+  $('#meta').textContent = `Scanning ${wlState.count || 'your'} stocks… this runs the model on each one.`;
+  try{
+    const q = new URLSearchParams({interval:state.interval, samples:5, limit:0});
+    const sr = await fetch('/api/scan?' + q, {method:'POST'});
+    const sj = await sr.json();
+    if(!sr.ok) throw new Error(sj.detail || 'Request failed');
+    let d = null;
+    while(true){
+      const pr = await fetch('/api/scan/' + sj.job_id);
+      const pj = await pr.json();
+      if(!pr.ok) throw new Error(pj.detail || 'Request failed');
+      if(pj.status === 'done'){ d = pj.result; break; }
+      if(pj.status === 'error') throw new Error(pj.error || 'Scan failed');
+      await new Promise(res => setTimeout(res, 2000));
+    }
+    state.items = d.items;
+    const best = d.items.find(i => i.action !== 'WAIT') || d.items[0] || null;
+    state.best = best;
+    renderHero(best);
+    renderList(d.items.filter(i => i !== best));
+    renderBudgetNote();
+    $('#symbolChips').innerHTML = d.items.map(i =>
+      `<button class="chip" data-symbol="${esc(i.symbol)}">${esc(i.symbol)}</button>`).join('');
+    const t = new Date(d.generated_at).toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit'});
+    $('#meta').textContent = `${d.scanned} stocks · ${state.interval} candles · ${d.engine} · ${t}`;
+    const scanNote = $('#scanNote'); if (scanNote) scanNote.textContent = d.failed.length ? d.failed.length + ' failed' : 'tap for chart';
+    $('#engineNote').textContent = `Running on ${d.device}. Engine: ${d.engine}.`;
+    if(!state.symbol && d.items.length){
+      const cur = d.items[0].symbol;
+      if($('#view-chart').classList.contains('hidden') === false) openSymbol(cur);
+      else state.symbol = cur;
+    }
+  }catch(e){
+    $('#meta').textContent = 'Scan failed';
+    $('#hero').innerHTML = `<div class="card"><p class="errtext">${esc(e.message)}</p>
+      <p class="note">Make sure the server is running, then tap ↻.</p></div>`;
+  }finally{
+    btn.classList.remove('busy'); btn.disabled = false;
+  }
+}
+
+/* ---------- navigation ---------- */
+
+function setTab(tab){
+  ['today','chart','test','guide'].forEach(name => {
+    $('#view-' + name).classList.toggle('hidden', name !== tab);
+    document.querySelector(`.tabbar button[data-tab="${name}"]`).classList.toggle('active', name === tab);
+  });
+  if(tab === 'chart' && !state.detail && state.items.length) openSymbol(state.symbol || state.items[0].symbol);
+  if(tab === 'test'){ renderBtSymbols(); loadScoreboard(); }
+  window.scrollTo({top:0, behavior:'smooth'});
+}
+
+document.querySelectorAll('.tabbar button').forEach(b =>
+  b.addEventListener('click', () => setTab(b.dataset.tab)));
+
+document.addEventListener('click', e => {
+  const open = e.target.closest('[data-open]');
+  if(open){ openSymbol(open.dataset.open); return; }
+  const sym = e.target.closest('#symbolChips [data-symbol]');
+  if(sym){ openSymbol(sym.dataset.symbol); }
+});
+
+$('#intervalChips').addEventListener('click', e => {
+  const chip = e.target.closest('[data-interval]');
+  if(!chip) return;
+  state.interval = chip.dataset.interval;
+  document.querySelectorAll('#intervalChips .chip').forEach(c =>
+    c.classList.toggle('active', c === chip));
+  state.detail = null;
+  if(!$('#view-chart').classList.contains('hidden')) showChartMsg('Waiting for the new scan…');
+  load();
+});
+
+$('#refresh').addEventListener('click', () => { state.detail = null; load(); });
+
+/* ---------- watchlist editing ---------- */
+
+const wlState = {items: [], count: 0, max: 30};
+
+async function loadWatchlist(){
+  try{
+    const r = await fetch('/api/watchlist');
+    const d = await r.json();
+    wlState.items = d.items || [];
+    wlState.count = d.count;
+    wlState.max = d.max;
+    renderWatchlist();
+    renderBtSymbols();
+  }catch(e){ /* reported by the signal view */ }
+}
+
+function renderWatchlist(){
+  $('#wlCount').textContent = `${wlState.count}/${wlState.max}`;
+  $('#wlChips').innerHTML = wlState.items.map(i =>
+    `<span class="wlchip">${esc(i.symbol)}<button data-remove="${esc(i.symbol)}" aria-label="Remove ${esc(i.symbol)}">×</button></span>`).join('');
+}
+
+async function addTicker(){
+  const input = $('#wlInput');
+  const symbol = input.value.trim().toUpperCase();
+  if(!symbol) return;
+  const btn = $('#wlAdd');
+  btn.disabled = true;
+  $('#wlMsg').textContent = `Checking ${symbol}…`;
+  try{
+    const r = await fetch('/api/watchlist', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({symbol})});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || 'Could not add that ticker.');
+    input.value = '';
+    $('#wlMsg').textContent = `Added ${d.symbol} — ${d.name}. Scanning again…`;
+    await loadWatchlist();
+    state.detail = null;
+    await load();
+    $('#wlMsg').textContent = `Added ${d.symbol} — ${d.name}.`;
+  }catch(e){
+    $('#wlMsg').textContent = e.message;
+  }finally{
+    btn.disabled = false;
+  }
+}
+
+async function removeTicker(symbol){
+  $('#wlMsg').textContent = `Removing ${symbol}…`;
+  try{
+    const r = await fetch('/api/watchlist/' + encodeURIComponent(symbol), {method:'DELETE'});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || 'Could not remove that ticker.');
+    await loadWatchlist();
+    state.detail = null;
+    await load();
+    $('#wlMsg').textContent = `Removed ${symbol}.`;
+  }catch(e){
+    $('#wlMsg').textContent = e.message;
+  }
+}
+
+function toggleEditor(){
+  const editor = $('#wlEditor');
+  const open = editor.classList.contains('hidden');
+  editor.classList.toggle('hidden', !open);
+  $('#wlToggle').classList.toggle('on', open);
+  if(open) $('#wlInput').focus();
+}
+
+$('#wlToggle').addEventListener('click', toggleEditor);
+$('#wlAdd').addEventListener('click', addTicker);
+$('#wlInput').addEventListener('keydown', e => { if(e.key === 'Enter'){ e.preventDefault(); addTicker(); } });
+$('#wlChips').addEventListener('click', e => {
+  const btn = e.target.closest('[data-remove]');
+  if(btn) removeTicker(btn.dataset.remove);
+});
+
+/* ---------- scoreboard ---------- */
+
+const sb = {rows: [], job: null, timer: null};
+
+const verdictStyle = v => (v === 'keep' ? 'call' : v === 'drop' ? 'put' : 'wait');
+
+async function loadSettings(){
+  try{
+    const r = await fetch('/api/settings');
+    const d = await r.json();
+    document.querySelectorAll('#expiryChips .chip').forEach(c =>
+      c.classList.toggle('active', c.dataset.expiry === d.expiry));
+  }catch(e){ /* server offline */ }
+}
+
+async function setExpiry(key){
+  document.querySelectorAll('#expiryChips .chip').forEach(c =>
+    c.classList.toggle('active', c.dataset.expiry === key));
+  try{
+    const r = await fetch('/api/settings', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({expiry: key})});
+    if(!r.ok) throw new Error('could not save');
+    load();
+  }catch(e){
+    loadSettings();
+  }
+}
+
+$('#expiryChips').addEventListener('click', e => {
+  const chip = e.target.closest('[data-expiry]');
+  if(chip && !chip.classList.contains('active')) setExpiry(chip.dataset.expiry);
+});
+
+async function loadScoreboard(){
+  try{
+    const r = await fetch('/api/scoreboard');
+    const d = await r.json();
+    sb.rows = d.rows || [];
+    renderScoreboard(d);
+  }catch(e){ /* server offline; the signal view already says so */ }
+}
+
+function renderScoreboard(d){
+  const meta = $('#sbMeta');
+  if(meta) meta.textContent = d.count ? `${d.count} scored` : 'nothing scored yet';
+  const box = $('#sbRows');
+  if(!box) return;
+  if(!sb.rows.length){
+    box.innerHTML = '<p class="note" style="margin:0">No results yet — run one backtest below, or score the whole watchlist.</p>';
+    return;
+  }
+  box.innerHTML = sb.rows.map(row => `<div class="row" data-score="${esc(row.symbol)}">
+      <span class="pill ${verdictStyle(row.verdict)}">${esc(row.verdict.toUpperCase())}</span>
+      <div><div class="sym">${esc(row.symbol)}</div><div class="nm">${row.called} calls · ${row.windows}w · <span class="${row.pnl_per_contract == null ? 'muted' : row.pnl_per_contract > 0 ? 'up' : row.pnl_per_contract < 0 ? 'down' : 'muted'}">${row.pnl_per_contract == null ? '—' : (row.pnl_per_contract > 0 ? '+$' : row.pnl_per_contract < 0 ? '−$' : '$') + Math.abs(row.pnl_per_contract).toFixed(0)}</span>${row.avg_delta == null ? '' : ` · Δ${row.avg_delta.toFixed(2)}`}${row.avg_theta_contract == null ? '' : ` · θ${row.avg_theta_contract > 0 ? '+' : '−'}$${Math.abs(row.avg_theta_contract).toFixed(0)}`}</div></div>
+      <div class="mid"><b>${row.forecast_hit_rate == null ? '—' : row.forecast_hit_rate.toFixed(0) + '%'}</b><br>base ${row.base_rate == null ? '—' : row.base_rate.toFixed(0) + '%'}</div>
+      <div class="arrow">›</div>
+    </div>`).join('');
+}
+
+async function runScoreboard(){
+  const btn = $('#sbRun');
+  btn.disabled = true;
+  $('#sbNote').textContent = 'Starting…';
+  clearTimeout(sb.timer);
+  try{
+    const r = await fetch('/api/scoreboard/run', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({interval: state.interval, samples: 2, windows: 8})});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || 'could not start scoring');
+    sb.job = d.job;
+    pollScoreboard();
+  }catch(e){
+    $('#sbNote').textContent = e.message;
+    btn.disabled = false;
+  }
+}
+
+async function pollScoreboard(){
+  clearTimeout(sb.timer);
+  try{
+    const r = await fetch('/api/backtest/' + sb.job);
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || 'lost the job');
+    if(d.status === 'running'){
+      $('#sbNote').textContent = `Scoring ${d.done}/${d.total}${d.current ? ' — ' + d.current : ''}. Roughly 20 seconds per ticker on CPU.`;
+      sb.timer = setTimeout(pollScoreboard, 3000);
+      return;
+    }
+    $('#sbRun').disabled = false;
+    if(d.status === 'error'){
+      $('#sbNote').textContent = 'Scoring failed: ' + d.error;
+      return;
+    }
+    await loadScoreboard();
+    $('#sbNote').textContent = `Done — ${d.result ? d.result.scored : ''} tickers scored from fresh backtests.`;
+  }catch(e){
+    $('#sbNote').textContent = e.message;
+    $('#sbRun').disabled = false;
+  }
+}
+
+$('#sbRun').addEventListener('click', runScoreboard);
+$('#sbRows').addEventListener('click', e => {
+  const row = e.target.closest('[data-score]');
+  if(!row) return;
+  bt.symbol = row.dataset.score;
+  renderBtSymbols();
+  startBacktest();
+});
+
+/* ---------- backtest ---------- */
+
+const bt = {symbol: null, job: null, timer: null};
+
+function renderBtSymbols(){
+  const box = $('#btSymbols');
+  if(!box) return;
+  if(!bt.symbol && wlState.items.length) bt.symbol = wlState.items[0].symbol;
+  box.innerHTML = wlState.items.map(i =>
+    `<button class="chip${bt.symbol === i.symbol ? ' active' : ''}" data-bt="${esc(i.symbol)}">${esc(i.symbol)}</button>`).join('');
+  const btn = $('#btRun');
+  if(btn && !btn.disabled) btn.textContent = `Run backtest on ${bt.symbol || 'watchlist'}`;
+}
+
+async function startBacktest(){
+  const symbol = bt.symbol || (wlState.items[0] && wlState.items[0].symbol);
+  if(!symbol) return;
+  const btn = $('#btRun');
+  btn.disabled = true;
+  $('#btResult').innerHTML = '';
+  $('#btStatus').textContent = 'Starting…';
+  clearTimeout(bt.timer);
+  try{
+    const r = await fetch('/api/backtest', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({symbol, interval: state.interval, samples: 3, checkpoints: 12})});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || 'could not start the backtest');
+    bt.job = d.job;
+    pollBacktest();
+  }catch(e){
+    $('#btStatus').textContent = e.message;
+    btn.disabled = false;
+  }
+}
+
+async function pollBacktest(){
+  clearTimeout(bt.timer);
+  try{
+    const r = await fetch('/api/backtest/' + bt.job);
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || 'lost the job');
+    if(d.status === 'running'){
+      $('#btStatus').textContent = `Running ${d.symbol}: window ${d.done} of ${d.total}. The model runs for every window, so sit tight.`;
+      bt.timer = setTimeout(pollBacktest, 2500);
+      return;
+    }
+    $('#btRun').disabled = false;
+    if(d.status === 'error'){
+      $('#btStatus').textContent = 'Backtest failed: ' + d.error;
+      return;
+    }
+    const res = d.result;
+    $('#btStatus').textContent = `Done — ${res.windows} windows on ${res.symbol} (${res.interval}).`;
+    renderBacktest(res);
+    loadScoreboard();
+  }catch(e){
+    $('#btStatus').textContent = e.message;
+    $('#btRun').disabled = false;
+  }
+}
+
+function renderBacktest(r){
+  const pctText = v => (v == null ? '—' : v.toFixed(0) + '%');
+  const signed = v => (v == null ? '—' : (v > 0 ? '+' : '') + v.toFixed(2) + '%');
+  const cash = v => (v == null ? '—' : (v > 0 ? '+$' : v < 0 ? '−$' : '$') + Math.abs(v).toFixed(0));
+  const none = r.called === 0;
+  const moneyTone = r.pnl_per_contract == null ? 'muted' : r.pnl_per_contract > 0 ? 'up' : r.pnl_per_contract < 0 ? 'down' : 'muted';
+  const tone = none ? 'wait' : r.hit_rate >= 55 ? 'call' : r.hit_rate >= 45 ? 'wait' : 'put';
+  const headline = none
+    ? `No trades in ${r.windows} windows`
+    : `${pctText(r.hit_rate)} of calls were right`;
+  const leanRate = r.forecast_hit_rate == null ? '—' : pctText(r.forecast_hit_rate);
+  $('#btResult').innerHTML = `
+  <article class="card hero ${tone}">
+    <div class="hero-top">
+      <span class="pill ${tone}">${none ? 'NO CALLS' : 'HIT RATE'}</span>
+      <span class="conf">${esc(r.engine)}</span>
+    </div>
+    <h2 style="font-size:20px">${esc(headline)}</h2>
+    <p class="plan">${none
+      ? `Every window was a WAIT, so no trades to score. The raw forecast still pointed somewhere in ${r.forecast_scored} of them.`
+      : `${r.called} of ${r.windows} windows produced a trade: ${r.targets} hit target, ${r.stops} hit stop, ${r.expired} expired. Buying one contract per signal: <b>${cash(r.pnl_per_contract)}</b> (${r.profitable_trades} up, ${r.losing_trades} down).`}</p>
+    ${r.called > 0 && r.called < 5 ? `<p class="note" style="margin:8px 0 0">Only ${r.called} trade${r.called === 1 ? '' : 's'} were called, so this rate is a hint rather than proof — try another ticker or timeframe.</p>` : ''}
+    <div class="grid">
+      <div><span>Trades called</span><b>${r.called} / ${r.windows}</b></div>
+      <div><span>Calls right</span><b class="${r.hit_rate == null ? 'muted' : r.hit_rate >= 50 ? 'up' : 'down'}">${pctText(r.hit_rate)}</b></div>
+      <div><span>Raw forecast right</span><b class="${r.forecast_hit_rate == null ? 'muted' : r.forecast_hit_rate >= 50 ? 'up' : 'down'}">${leanRate}</b></div>
+      <div><span>Price rose in</span><b>${pctText(r.base_rate)}</b></div>
+      <div><span>CALLs right</span><b>${r.calls.count} · ${pctText(r.calls.hit_rate)}</b></div>
+      <div><span>PUTs right</span><b>${r.puts.count} · ${pctText(r.puts.hit_rate)}</b></div>
+      <div><span>Avg predicted</span><b>${signed(r.avg_predicted_move)}</b></div>
+      <div><span>Avg actual</span><b>${signed(r.avg_actual_move)}</b></div>
+      <div><span>Option P&amp;L</span><b class="${moneyTone}">${cash(r.pnl_per_contract)}</b></div>
+      <div><span>Avg return / trade</span><b class="${r.avg_return_pct == null ? 'muted' : r.avg_return_pct > 0 ? 'up' : 'down'}">${signed(r.avg_return_pct)}</b></div>
+    </div>
+    <p class="note" style="margin:14px 0 0">Each window covers ${r.horizon_candles} ${esc(r.interval)} candles and is scored on the real close. "Raw forecast right" ignores the gates and asks whether the model's own direction was correct — the gap between it and "Calls right" is what the filters did for you.</p>
+    <p class="note" style="margin:6px 0 0">P&amp;L buys one contract per signal at the app's own premium estimate and marks it again at the exit (target, stop or close), holding implied vol fixed. No commissions or slippage, so treat it as an estimate — a right direction can still lose money when the stop is hit first.</p>
+  </article>
+  <div class="card" style="padding:14px 16px 6px">
+    <div class="sectionhead" style="margin:0 0 4px"><h3>Window by window</h3><small>oldest first</small></div>
+    <table class="pred" id="btTable"></table>
+  </div>`;
+  const rows = r.trades.map(t => `<tr>
+      <td>${new Date(t.at * 1000).toLocaleDateString(undefined,{day:'2-digit',month:'short'})}</td>
+      <td>${t.action === 'WAIT' ? '—' : t.action}</td>
+      <td class="${t.correct === true ? 'up' : t.correct === false ? 'down' : 'muted'}">${t.correct === true ? 'right' : t.correct === false ? 'wrong' : '—'}</td>
+      <td class="band">${t.actual_move > 0 ? '+' : ''}${t.actual_move.toFixed(2)}%</td>
+      <td class="band">${esc(t.outcome)}</td>
+      <td class="band ${t.pnl == null ? 'muted' : t.pnl > 0 ? 'up' : t.pnl < 0 ? 'down' : 'muted'}">${cash(t.pnl)}</td>
+    </tr>`).join('');
+  $('#btTable').innerHTML = `<tr><th>Date</th><th>Call</th><th>Result</th><th>Move</th><th>Outcome</th><th>P&amp;L</th></tr>${rows}`;
+}
+
+$('#btRun').addEventListener('click', startBacktest);
+$('#btSymbols').addEventListener('click', e => {
+  const chip = e.target.closest('[data-bt]');
+  if(!chip) return;
+  bt.symbol = chip.dataset.bt;
+  renderBtSymbols();
+});
+
+/* ---------- automatic alerts ---------- */
+
+const alertState = {publicKey:null, subscribers:0, watched:'', interval_minutes:15, recent:[]};
+
+function b64ToBytes(value){
+  const padding = '='.repeat((4 - value.length % 4) % 4);
+  const base64 = (value + padding).replace(/-/g,'+').replace(/_/g,'/');
+  const raw = atob(base64);
+  return Uint8Array.from([...raw].map(c => c.charCodeAt(0)));
+}
+
+async function registerWorker(){
+  if(!('serviceWorker' in navigator)) return null;
+  try{ return await navigator.serviceWorker.register('/sw.js'); }catch(e){ return null; }
+}
+
+function renderAlerts(){
+  const on = alertState.subscribers > 0;
+  const bell = $('#alertsBtn');
+  bell.classList.toggle('on', on);
+  bell.classList.remove('pulse');
+  const status = $('#alertsStatus');
+  if(!status) return;
+  status.textContent = on
+    ? `Alerts are on for this device. The server checks ${alertState.watched} every ${alertState.interval_minutes} minutes and notifies you when a new CALL or PUT appears.`
+    : 'Alerts are off on this device. Turn them on and a notification will arrive the moment a new CALL or PUT appears — no need to watch the screen.';
+  $('#enableAlerts').textContent = on ? 'Turn off alerts on this device' : 'Turn on alerts';
+  const feed = alertState.recent || [];
+  $('#alertFeed').innerHTML = feed.length
+    ? '<div class="sectionhead" style="margin:16px 0 6px"><h3>Recent alerts</h3><small>latest first</small></div>' +
+      feed.map(a => `<div class="row" style="cursor:default">
+        <span class="pill ${a.action === 'CALL' ? 'call' : 'put'}">${esc(a.action)}</span>
+        <div><div class="sym">${esc(a.symbol)}</div><div class="nm">${new Date(a.created_at).toLocaleString(undefined,{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'})}${a.flipped_from ? ' · from ' + esc(a.flipped_from) : ''}</div></div>
+        <div class="mid"><b>$${money(a.entry)}</b><br>${esc(a.contract || '')}</div>
+      </div>`).join('')
+    : '<p class="note">No alerts yet — new signals will appear here the moment they fire.</p>';
+}
+
+async function loadAlerts(){
+  try{
+    const r = await fetch('/api/alerts');
+    const d = await r.json();
+    alertState.publicKey = d.public_key;
+    alertState.subscribers = d.subscribers;
+    alertState.watched = d.watched;
+    alertState.interval_minutes = d.interval_minutes;
+    alertState.recent = d.recent || [];
+    renderAlerts();
+  }catch(e){ /* server offline; the signal view already reports it */ }
+}
+
+async function toggleAlerts(){
+  if(alertState.subscribers > 0){
+    const reg = await navigator.serviceWorker.getRegistration();
+    const sub = reg ? await reg.pushManager.getSubscription() : null;
+    if(sub){
+      await fetch('/api/alerts/unsubscribe', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({endpoint: sub.endpoint})}).catch(() => {});
+      await sub.unsubscribe().catch(() => {});
+    }
+    await loadAlerts();
+    return;
+  }
+  if(!('serviceWorker' in navigator) || !('PushManager' in window)){
+    $('#alertsStatus').textContent = 'This browser cannot show push alerts. On iPhone, add the app to your home screen (Share → Add to Home Screen), open it from there, then try again.';
+    return;
+  }
+  const permission = await Notification.requestPermission();
+  if(permission !== 'granted'){
+    $('#alertsStatus').textContent = 'Notifications are blocked. Allow them for this app in your browser or phone settings, then try again.';
+    return;
+  }
+  try{
+    const reg = await navigator.serviceWorker.register('/sw.js');
+    await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.subscribe({userVisibleOnly:true, applicationServerKey: b64ToBytes(alertState.publicKey)});
+    await fetch('/api/alerts/subscribe', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({subscription: sub.toJSON()})});
+    await loadAlerts();
+    $('#alertsStatus').textContent = 'Alerts on. Send yourself a test notification to confirm.';
+  }catch(e){
+    $('#alertsStatus').textContent = 'Could not turn on alerts: ' + e.message;
+  }
+}
+
+async function testAlert(){
+  const status = $('#alertsStatus');
+  try{
+    const r = await fetch('/api/alerts/test', {method:'POST'});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || 'request failed');
+    const delivered = (d.results || []).some(x => x.ok);
+    status.textContent = delivered
+      ? 'Test sent — check your notifications on this device.'
+      : 'Test could not be delivered. Turn alerts off and on again, then retry.';
+  }catch(e){
+    status.textContent = 'Test failed: ' + e.message;
+  }
+}
+
+async function checkNow(){
+  const btn = $('#checkAlerts');
+  const label = btn.textContent;
+  btn.disabled = true; btn.textContent = 'Checking… (this can take a minute)';
+  try{
+    const r = await fetch('/api/alerts/check', {method:'POST'});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || 'request failed');
+    await loadAlerts();
+    await load();
+    $('#alertsStatus').textContent = d.seeded
+      ? `Baseline saved from ${d.scanned} stocks. You'll be alerted when a signal changes from here.`
+      : d.new.length
+        ? `${d.new.length} new signal${d.new.length === 1 ? '' : 's'}: ${d.new.map(a => a.action + ' ' + a.symbol).join(', ')}.`
+        : `Checked ${d.scanned} stocks — no new signals yet.`;
+  }catch(e){
+    $('#alertsStatus').textContent = 'Check failed: ' + e.message;
+  }finally{
+    btn.disabled = false; btn.textContent = label;
+  }
+}
+
+$('#alertsBtn').addEventListener('click', () => { setTab('guide'); toggleAlerts(); });
+$('#enableAlerts').addEventListener('click', toggleAlerts);
+$('#testAlerts').addEventListener('click', testAlert);
+$('#checkAlerts').addEventListener('click', checkNow);
+
+load();
+state.timer = setInterval(load, 5 * 60 * 1000);
+registerWorker();
+$('#budgetInput').value = state.budget ? String(state.budget) : '';
+$('#budgetInput').addEventListener('input', e => {
+  const value = Math.max(0, Number(e.target.value) || 0);
+  state.budget = value;
+  try { localStorage.setItem('kronos-budget', String(value)); } catch (err) { /* private mode */ }
+  if(state.best) renderHero(state.best);
+  renderList(state.items.filter(i => i !== state.best));
+  renderBudgetNote();
+});
+
+loadSettings();
+loadAlerts();
+loadWatchlist();
+loadScoreboard();
+setInterval(loadAlerts, 60 * 1000);
+</script>
+</body>
+</html>

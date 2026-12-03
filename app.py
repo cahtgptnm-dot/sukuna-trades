@@ -1,0 +1,1426 @@
+"""Stock signal app: Yahoo Finance candles -> Kronos forecast -> today's CALL / PUT idea.
+
+The server scans a stock watchlist, forecasts the next 24 candles for every name
+and turns each forecast into a plain-language options idea: CALL or PUT, entry,
+target, stop, strike, expiry and the exact times the forecast covers.
+"""
+from __future__ import annotations
+
+import math
+import os
+import sys
+import threading
+import time as _time
+from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote as urlquote
+
+import json
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import numpy as np
+import pandas as pd
+import requests
+from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+import alerts
+import scoreboard
+
+ROOT = Path(__file__).parent
+KRONOS_DIR = Path(os.environ.get("KRONOS_DIR", ROOT / "Kronos"))
+
+PRED_LEN = 24
+HISTORY_SHOWN = 90
+COLS = ["open", "high", "low", "close", "volume", "amount"]
+
+# name -> (model repo, tokenizer repo, max context in candles)
+MODELS = {
+    "mini": ("NeoQuasar/Kronos-mini", "NeoQuasar/Kronos-Tokenizer-2k", 2048),
+    "small": ("NeoQuasar/Kronos-small", "NeoQuasar/Kronos-Tokenizer-base", 512),
+    "base": ("NeoQuasar/Kronos-base", "NeoQuasar/Kronos-Tokenizer-base", 512),
+}
+INTERVAL_MS = {"5m": 300_000, "15m": 900_000, "1h": 3_600_000, "1d": 86_400_000}
+RANGES = {"5m": "5d", "15m": "1mo", "1h": "3mo", "1d": "2y"}
+INTERVAL_LABEL = {"5m": "5 minutes", "15m": "15 minutes", "1h": "1 hour", "1d": "1 day"}
+
+# Starting watchlist. The live list is edited in the app and stored in state/watchlist.json.
+DEFAULT_WATCHLIST = {
+    "NVDA": "NVIDIA",
+    "AAPL": "Apple",
+    "MSFT": "Microsoft",
+    "TSLA": "Tesla",
+    "AMD": "AMD",
+    "META": "Meta Platforms",
+    "AMZN": "Amazon",
+    "GOOGL": "Alphabet",
+    "SPY": "S&P 500 ETF",
+    "QQQ": "Nasdaq 100 ETF",
+    # cheaper, heavily traded names
+    "SNAP": "Snap",
+    "F": "Ford",
+    "AAL": "American Airlines",
+    "SOFI": "SoFi",
+    "RIVN": "Rivian",
+    "T": "AT&T",
+    "PFE": "Pfizer",
+    "CCL": "Carnival",
+    # index ETFs (SPY and QQQ are above)
+    "DIA": "Dow Jones ETF",
+    "IWM": "Russell 2000 ETF",
+}
+MAX_WATCHLIST = 30
+
+# Scan speed. The model is small and each forecast is a chain of short ops, so a
+# single-threaded worker is faster per ticker than a 2-threaded one, and running
+# several tickers at once beats forecasting them one after another.
+MODEL_THREADS = max(1, int(os.environ.get("MODEL_THREADS", "1")))
+SCAN_WORKERS = max(1, int(os.environ.get("SCAN_WORKERS", "4")))
+FETCH_WORKERS = max(1, int(os.environ.get("FETCH_WORKERS", "4")))
+CANDLE_TTL_SEC = float(os.environ.get("CANDLE_TTL_SEC", "120"))
+WATCHLIST_PATH = alerts.STATE_DIR / "watchlist.json"
+
+YAHOO_HOSTS = ["https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com"]
+# Yahoo answers a plain client string; full browser User-Agents get rate limited (HTTP 429).
+HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+_last_call = 0.0
+_max_concurrency = threading.Lock()
+
+# ---------------------------------------------------------------- Kronos (optional)
+
+KRONOS_OK = False
+KRONOS_ERROR = ""
+_torch = None
+LITE_ENGINE = False
+LitePredictor = None
+Kronos = KronosPredictor = KronosTokenizer = None
+
+try:
+    if (KRONOS_DIR / "model").exists():
+        sys.path.insert(0, str(KRONOS_DIR))
+        import torch as _torch_mod  # noqa: F401
+        from model import Kronos, KronosPredictor, KronosTokenizer  # noqa: F401
+
+        _torch_mod.set_num_threads(MODEL_THREADS)
+        _torch = _torch_mod
+        KRONOS_OK = True
+    else:
+        KRONOS_ERROR = f"Kronos repo not found at {KRONOS_DIR}; using built-in statistics."
+except Exception as exc:  # torch missing, import error, ...
+    KRONOS_ERROR = f"Kronos unavailable ({exc}); using built-in statistics."
+
+# Torch-free fallback: the same Kronos weights exported to ONNX (see lite_engine.py).
+# This is what runs on small hosts, where PyTorch does not fit in memory.
+if not KRONOS_OK:
+    try:
+        import lite_engine
+
+        if lite_engine.available():
+            LitePredictor = lite_engine.LitePredictor
+            LITE_ENGINE = True
+            KRONOS_OK = True
+            KRONOS_ERROR = ""
+        elif not KRONOS_ERROR:
+            KRONOS_ERROR = "Lite Kronos graphs missing; using built-in statistics."
+    except Exception as exc:
+        KRONOS_ERROR = f"{KRONOS_ERROR} Lite engine unavailable ({exc}).".strip()
+
+
+def pick_device() -> str:
+    if _torch is None:
+        return "cpu"
+    if _torch.cuda.is_available():
+        return "cuda:0"
+    if getattr(_torch.backends, "mps", None) and _torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+DEVICE = pick_device()
+_predictors: dict[str, Any] = {}
+_cache: dict[tuple, dict] = {}
+_candles: dict[tuple, tuple[float, Any]] = {}
+_lock = threading.Lock()  # one forecast at a time from a single-ticker request
+_model_slots = threading.Semaphore(SCAN_WORKERS)  # caps concurrent model calls
+_model_lock = threading.Lock()  # Kronos predictor is not thread-safe: serialize inference
+_watchlist_lock = threading.Lock()
+_watchlist_cache: dict[str, str] | None = None
+
+
+def save_watchlist(items: dict[str, str]) -> None:
+    WATCHLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
+    WATCHLIST_PATH.write_text(json.dumps(items, indent=2))
+
+
+def watchlist() -> dict[str, str]:
+    """The tickers the user keeps, seeded from DEFAULT_WATCHLIST on first run."""
+    global _watchlist_cache
+    if _watchlist_cache is not None:
+        return _watchlist_cache
+    try:
+        data = json.loads(WATCHLIST_PATH.read_text())
+    except Exception:
+        data = None
+    if not data:
+        data = dict(DEFAULT_WATCHLIST)
+        save_watchlist(data)
+    _watchlist_cache = {str(k).upper(): str(v) for k, v in data.items()}
+    return _watchlist_cache
+
+
+def set_watchlist(items: dict[str, str]) -> None:
+    global _watchlist_cache
+    save_watchlist(items)
+    _watchlist_cache = items
+
+
+def get_predictor(name: str):
+    if name not in _predictors:
+        if LITE_ENGINE:
+            _predictors[name] = LitePredictor(max_context=MODELS[name][2], threads=MODEL_THREADS)
+        else:
+            model_id, tok_id, max_ctx = MODELS[name]
+            tokenizer = KronosTokenizer.from_pretrained(tok_id)
+            model = Kronos.from_pretrained(model_id)
+            _predictors[name] = KronosPredictor(model, tokenizer, device=DEVICE, max_context=max_ctx)
+    return _predictors[name]
+
+
+# ---------------------------------------------------------------- market data
+
+
+def _throttle() -> None:
+    """Keep at least 0.7s between Yahoo calls so a scan of 6 names is not rate limited."""
+    global _last_call
+    with _max_concurrency:
+        wait = 0.7 - (_time.time() - _last_call)
+        if wait > 0:
+            _time.sleep(wait)
+        _last_call = _time.time()
+
+
+def fetch_candles(symbol: str, interval: str, limit: int) -> pd.DataFrame:
+    """Closed candles for a ticker from Yahoo Finance (no API key needed)."""
+    last_err: Exception | None = None
+    payload = None
+    params = {"interval": interval, "range": RANGES[interval], "includePrePost": "false"}
+    for attempt in range(3):
+        for host in YAHOO_HOSTS:
+            try:
+                _throttle()
+                r = requests.get(
+                    f"{host}/v8/finance/chart/{urlquote(symbol, safe='')}",
+                    params=params,
+                    headers=HEADERS,
+                    timeout=20,
+                )
+                r.raise_for_status()
+                payload = r.json()["chart"]["result"][0]
+                break
+            except Exception as exc:  # try the next host, then back off
+                last_err = exc
+        if payload is not None:
+            break
+        _time.sleep(1.5 * (attempt + 1))
+    if payload is None:
+        raise HTTPException(502, f"Could not reach Yahoo Finance for {symbol}: {last_err}")
+
+    ts = payload.get("timestamp") or []
+    quote = (payload.get("indicators", {}).get("quote") or [{}])[0]
+    df = pd.DataFrame(
+        {
+            "open_ms": np.asarray(ts, dtype="int64") * 1000,
+            "open": quote.get("open"),
+            "high": quote.get("high"),
+            "low": quote.get("low"),
+            "close": quote.get("close"),
+            "volume": quote.get("volume"),
+        }
+    )
+    df = df.dropna(subset=["open", "high", "low", "close"])
+    if df.empty:
+        raise HTTPException(502, f"Yahoo returned no usable candles for {symbol}.")
+    for c in ["open", "high", "low", "close", "volume"]:
+        df[c] = df[c].astype(float)
+    df["volume"] = df["volume"].fillna(0.0)
+    df["amount"] = df["close"] * df["volume"]
+
+    # drop the candle that is still forming
+    now_ms = int(_time.time() * 1000)
+    df = df[df["open_ms"] + INTERVAL_MS[interval] <= now_ms]
+    df = df.tail(limit).reset_index(drop=True)
+    if len(df) < 30:
+        raise HTTPException(502, f"Not enough closed candles for {symbol}.")
+    return df
+
+
+def lookup_symbol(symbol: str) -> dict:
+    """Validate a ticker against Yahoo and read its display name."""
+    symbol = symbol.strip().upper()
+    if not symbol or len(symbol) > 12:
+        raise HTTPException(400, "Enter a ticker like AAPL, BA or BTC-USD.")
+    for host in YAHOO_HOSTS:
+        try:
+            _throttle()
+            r = requests.get(
+                f"{host}/v8/finance/chart/{urlquote(symbol, safe='')}",
+                params={"interval": "1d", "range": "5d", "includePrePost": "false"},
+                headers=HEADERS,
+                timeout=20,
+            )
+            r.raise_for_status()
+            result = r.json().get("chart", {}).get("result") or []
+            if not result:
+                continue
+            meta = result[0].get("meta", {})
+            name = meta.get("longName") or meta.get("shortName") or meta.get("symbol") or symbol
+            return {"symbol": meta.get("symbol") or symbol, "name": str(name)[:60]}
+        except Exception:
+            continue
+    raise HTTPException(404, f"No market data for {symbol}. Check the ticker and try again.")
+
+
+# ---------------------------------------------------------------- forecasting
+
+
+def statistical_paths(df: pd.DataFrame, samples: int) -> np.ndarray:
+    """Fallback forecaster: simulated random walks from recent log returns."""
+    close = df["close"].to_numpy(dtype=float)
+    window = close[-121:]
+    rets = np.diff(np.log(window))
+    recent = rets[-60:] if len(rets) >= 60 else rets
+    mu, sigma = float(np.mean(recent)), float(np.std(recent) + 1e-9)
+    rng = np.random.default_rng(11)
+    paths = []
+    for _ in range(max(samples, 40)):  # simulation is free; more paths = steadier odds
+        steps = rng.normal(mu, sigma, PRED_LEN)
+        closes = close[-1] * np.exp(np.cumsum(steps))
+        opens = np.concatenate([[close[-1]], closes[:-1]])
+        highs = np.maximum(opens, closes) * (1 + sigma * 0.55)
+        lows = np.minimum(opens, closes) * (1 - sigma * 0.55)
+        paths.append(np.column_stack([opens, highs, lows, closes]))
+    return np.stack(paths)
+
+
+def fetch_candles_cached(symbol: str, interval: str, limit: int) -> pd.DataFrame:
+    """Candles with a short cache, so a repeat scan needs no network at all."""
+    key = (symbol, interval, limit)
+    now = _time.time()
+    if CANDLE_TTL_SEC > 0:
+        hit = _candles.get(key)
+        if hit and now - hit[0] < CANDLE_TTL_SEC:
+            return hit[1]
+    df = fetch_candles(symbol, interval, limit)
+    if len(_candles) > 200:  # keep the memo small
+        _candles.clear()
+    _candles[key] = (now, df)
+    return df
+
+
+def run_forecast(symbol: str, interval: str, model_name: str, samples: int,
+                 frame: pd.DataFrame | None = None) -> dict:
+    max_ctx = MODELS[model_name][2]
+    df = frame if frame is not None else fetch_candles_cached(symbol, interval, min(max_ctx, 1000))
+    last_ms = int(df["open_ms"].iloc[-1])
+    cache_key = (symbol, interval, model_name, samples, last_ms)
+    cached = _cache.get(cache_key)
+    if cached is not None:
+        return cached
+    with _model_slots:  # same sample paths, just several tickers at once
+        result = forecast_frame(df, symbol, interval, model_name, samples)
+    if len(_cache) > 500:
+        _cache.clear()
+    _cache[cache_key] = result
+    return result
+
+
+def forecast_frame(df: pd.DataFrame, symbol: str, interval: str, model_name: str,
+                   samples: int) -> dict:
+    """Forecast from an explicit candle frame — used live and by the backtest."""
+    step = INTERVAL_MS[interval]
+    last_ms = int(df["open_ms"].iloc[-1])
+    engine = f"Kronos-{model_name}"
+    if KRONOS_OK:
+        try:
+            with _model_lock:
+                predictor = get_predictor(model_name)
+                x_ts = pd.Series(pd.to_datetime(df["open_ms"], unit="ms"))
+                future_ms = [last_ms + step * (i + 1) for i in range(PRED_LEN)]
+                y_ts = pd.Series(pd.to_datetime(future_ms, unit="ms"))
+                runs = []
+                for _ in range(samples):
+                    pred = predictor.predict(
+                        df=df[COLS],
+                        x_timestamp=x_ts,
+                        y_timestamp=y_ts,
+                        pred_len=PRED_LEN,
+                        T=1.0,
+                        top_p=0.9,
+                        sample_count=1,
+                        verbose=False,
+                    )
+                    runs.append(pred[["open", "high", "low", "close"]].to_numpy(dtype=float))
+                stack = np.stack(runs)
+        except Exception:  # model weights missing / OOM: still give an answer
+            stack = statistical_paths(df, samples)
+            engine = "statistical (Kronos failed)"
+    else:
+        stack = statistical_paths(df, samples)
+        engine = "statistical"
+
+    future_ms = [last_ms + step * (i + 1) for i in range(PRED_LEN)]
+    mean = stack.mean(axis=0)
+    closes = stack[:, :, 3]
+    lo_q, hi_q = (10, 90) if len(closes) >= 3 else (0, 100)
+    lo = np.percentile(closes, lo_q, axis=0)
+    hi = np.percentile(closes, hi_q, axis=0)
+    last_close = float(df["close"].iloc[-1])
+
+    shown = df.tail(HISTORY_SHOWN)
+    result = {
+        "symbol": symbol,
+        "name": watchlist().get(symbol, symbol),
+        "interval": interval,
+        "model": model_name,
+        "engine": engine,
+        "device": DEVICE,
+        "samples": len(closes),
+        "last_close": last_close,
+        "prob_up": float(np.mean(closes[:, -1] > last_close)),
+        "history": [
+            {
+                "time": int(r.open_ms // 1000),
+                "open": float(r.open),
+                "high": float(r.high),
+                "low": float(r.low),
+                "close": float(r.close),
+            }
+            for r in shown.itertuples()
+        ],
+        "forecast": [
+            {
+                "time": future_ms[i] // 1000,
+                "open": float(mean[i, 0]),
+                "high": float(mean[i, 1]),
+                "low": float(mean[i, 2]),
+                "close": float(mean[i, 3]),
+            }
+            for i in range(PRED_LEN)
+        ],
+        "band": [
+            {"time": future_ms[i] // 1000, "lo": float(lo[i]), "hi": float(hi[i])}
+            for i in range(PRED_LEN)
+        ],
+        "change_pct": (last_close / float(df["close"].iloc[-2]) - 1) * 100 if len(df) > 1 else 0.0,
+        "atr_pct": atr_pct(df),
+        "trend": trend_label(df),
+    }
+    return result
+
+
+def atr_pct(df: pd.DataFrame, n: int = 14) -> float:
+    close, high, low = df["close"], df["high"], df["low"]
+    prev = close.shift(1)
+    tr = pd.concat([high - low, (high - prev).abs(), (low - prev).abs()], axis=1).max(axis=1)
+    atr = float(tr.rolling(n).mean().iloc[-1])
+    last = float(close.iloc[-1])
+    return atr / last * 100 if last else 0.0
+
+
+def trend_label(df: pd.DataFrame) -> str:
+    close = df["close"]
+    fast = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
+    slow = float(close.ewm(span=50, adjust=False).mean().iloc[-1])
+    if fast > slow * 1.002:
+        return "up"
+    if fast < slow * 0.998:
+        return "down"
+    return "sideways"
+
+
+# ---------------------------------------------------------------- signal engine
+
+
+def _strike_step(price: float) -> float:
+    for cap, step in ((25, 1.0), (100, 2.5), (250, 5.0), (500, 10.0)):
+        if price < cap:
+            return step
+    return 25.0
+
+
+def _nearest_strike(price: float, step: float) -> float:
+    """Closest listed strike — at-the-money, not deep in or out of it."""
+    return round(price / step) * step
+
+
+def _next_friday(day: date) -> date:
+    ahead = (4 - day.weekday()) % 7
+    return day + timedelta(days=ahead)
+
+
+# Extra days added past the forecast horizon when choosing the expiry.
+# "nearest" is the closest Friday; the others push the contract out so theta is gentler.
+EXPIRY_OPTIONS = {"nearest": 0, "2w": 14, "1m": 30, "3m": 90}
+DEFAULT_EXPIRY = "nearest"
+SETTINGS_PATH = alerts.STATE_DIR / "settings.json"
+_settings_cache: dict[str, str] | None = None
+
+
+def load_settings() -> dict[str, str]:
+    global _settings_cache
+    if _settings_cache is not None:
+        return _settings_cache
+    try:
+        data = json.loads(SETTINGS_PATH.read_text())
+    except Exception:
+        data = {}
+    expiry = data.get("expiry") if data.get("expiry") in EXPIRY_OPTIONS else DEFAULT_EXPIRY
+    _settings_cache = {"expiry": expiry}
+    return _settings_cache
+
+
+def save_settings(expiry: str) -> dict[str, str]:
+    global _settings_cache
+    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    SETTINGS_PATH.write_text(json.dumps({"expiry": expiry}, indent=2))
+    _settings_cache = {"expiry": expiry}
+    return _settings_cache
+
+
+def pick_expiry(interval: str, now: datetime | None = None) -> date:
+    """Suggested expiry: past the forecast horizon plus the chosen offset, on a Friday."""
+    anchor = now or datetime.now(timezone.utc)
+    horizon_end = anchor + timedelta(minutes=PRED_LEN * INTERVAL_MS[interval] // 60_000)
+    extra = EXPIRY_OPTIONS[load_settings()["expiry"]]
+    return _next_friday((horizon_end + timedelta(days=1 + extra)).date())
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _norm_pdf(x: float) -> float:
+    return math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
+
+
+def option_greeks(spot: float, strike: float, years: float, rate: float,
+                  vol: float, kind: str) -> tuple[float, float]:
+    """Delta per share and theta per share per calendar day (negative for longs)."""
+    if years <= 0 or vol <= 0 or spot <= 0 or strike <= 0:
+        itm = spot > strike
+        delta = (1.0 if itm else 0.0) if kind == "C" else (-1.0 if not itm else 0.0)
+        return delta, 0.0
+    sqrt_t = math.sqrt(years)
+    d1 = (math.log(spot / strike) + (rate + 0.5 * vol * vol) * years) / (vol * sqrt_t)
+    d2 = d1 - vol * sqrt_t
+    # time decay of the extrinsic value, shared by calls and puts
+    carry = spot * _norm_pdf(d1) * vol / (2.0 * sqrt_t)
+    discount = rate * strike * math.exp(-rate * years)
+    if kind == "C":
+        delta = _norm_cdf(d1)
+        theta_year = -carry - discount * _norm_cdf(d2)
+    else:
+        delta = _norm_cdf(d1) - 1.0
+        theta_year = -carry + discount * _norm_cdf(-d2)
+    return delta, theta_year / 365.0
+
+
+def black_scholes(spot: float, strike: float, years: float, rate: float,
+                  vol: float, kind: str) -> float:
+    """European call/put price per share. `kind` is "C" or "P"."""
+    if years <= 0 or vol <= 0 or spot <= 0 or strike <= 0:
+        return max(spot - strike, 0.0) if kind == "C" else max(strike - spot, 0.0)
+    sqrt_t = math.sqrt(years)
+    d1 = (math.log(spot / strike) + (rate + 0.5 * vol * vol) * years) / (vol * sqrt_t)
+    d2 = d1 - vol * sqrt_t
+    if kind == "C":
+        return spot * _norm_cdf(d1) - strike * math.exp(-rate * years) * _norm_cdf(d2)
+    return strike * math.exp(-rate * years) * _norm_cdf(-d2) - spot * _norm_cdf(-d1)
+
+
+SESSION_MINUTES = 390          # a 6.5 hour US trading session
+TRADING_DAYS_PER_YEAR = 252
+
+
+def _horizon_years(interval: str) -> float:
+    """Forecast horizon in trading years — stocks do not move overnight."""
+    if interval == "1d":
+        days = PRED_LEN
+    else:
+        days = PRED_LEN * (INTERVAL_MS[interval] / 60_000) / SESSION_MINUTES
+    return max(days / TRADING_DAYS_PER_YEAR, 1e-6)
+
+
+def implied_vol(fc: dict, interval: str) -> float:
+    """Annualised volatility from the model's own forecast spread (ATR fallback)."""
+    band = fc["band"][-1]
+    sigma_h = 0.0
+    if band["lo"] > 0 and band["hi"] > band["lo"]:
+        # the 10th-90th percentile spans about +/-1.2816 sigma of the log move
+        sigma_h = math.log(band["hi"] / band["lo"]) / (2 * 1.2816)
+    vol = sigma_h / math.sqrt(_horizon_years(interval)) if sigma_h > 0 else 0.0
+    # candle-range estimate, also on a trading-session clock
+    candles_per_year = TRADING_DAYS_PER_YEAR * SESSION_MINUTES / (INTERVAL_MS[interval] / 60_000)
+    vol_atr = (fc["atr_pct"] / 100) * math.sqrt(candles_per_year)
+    vol = max(vol, vol_atr) if vol > 0 else vol_atr
+    return min(max(vol, 0.15), 1.50)
+
+
+def estimate_option(spot: float, strike: float, expiry: date, interval: str,
+                    fc: dict, action: str) -> dict:
+    """Rough premium and cost per contract for the suggested strike and expiry."""
+    days = max((expiry - datetime.now(timezone.utc).date()).days, 1)
+    years = days / 365
+    vol = implied_vol(fc, interval)
+    kind = "C" if action == "CALL" else "P"
+    mid = max(black_scholes(spot, strike, years, RISK_FREE_RATE, vol, kind), 0.01)
+    low = max(black_scholes(spot, strike, years, RISK_FREE_RATE, vol * 0.85, kind), 0.01)
+    high = max(black_scholes(spot, strike, years, RISK_FREE_RATE, vol * 1.15, kind), 0.01)
+    breakeven = strike + mid if kind == "C" else strike - mid
+    delta, theta = option_greeks(spot, strike, years, RISK_FREE_RATE, vol, kind)
+    return {
+        # how the premium moves per $1 of stock, and per calendar day of waiting
+        "delta": round(delta, 3),
+        "delta_shares": round(delta * 100, 1),
+        "theta": round(theta, 3),
+        "theta_contract": round(theta * 100, 2),
+        "premium": round(mid, 2),
+        "premium_low": round(low, 2),
+        "premium_high": round(high, 2),
+        # one standard US option contract covers 100 shares
+        "contract_cost": round(mid * 100, 2),
+        "contract_cost_low": round(low * 100, 2),
+        "contract_cost_high": round(high * 100, 2),
+        "breakeven": round(breakeven, 2),
+        "iv_pct": round(vol * 100),
+        "days": days,
+    }
+
+
+def _entry_expiry(entry_ms: int, interval: str) -> datetime:
+    """The expiry a live signal would have used, anchored to the trade's own date."""
+    entry_dt = datetime.fromtimestamp(entry_ms / 1000, tz=timezone.utc)
+    expiry = pick_expiry(interval, entry_dt)
+    # options trade until the close, so treat expiry as the end of that day
+    return datetime(expiry.year, expiry.month, expiry.day, 20, 0, tzinfo=timezone.utc)
+
+
+def _option_value(spot: float, strike: float, expiry_dt: datetime, at_ms: int,
+                  vol: float, kind: str) -> float:
+    """Per-share option value at a moment in time, holding implied vol constant."""
+    at_dt = datetime.fromtimestamp(at_ms / 1000, tz=timezone.utc)
+    years = max((expiry_dt - at_dt).total_seconds(), 0.0) / (365 * 86400)
+    return black_scholes(spot, strike, years, RISK_FREE_RATE, vol, kind)
+
+
+def _human_period(minutes: int) -> str:
+    if minutes < 90:
+        return f"{max(minutes, 5)} minutes"
+    if minutes < 60 * 24:
+        return f"{round(minutes / 60)} hours"
+    days = round(minutes / (60 * 24))
+    return f"{days} day" if days == 1 else f"{days} days"
+
+
+# A CALL or PUT is only called when every gate below passes.
+MIN_CONFIDENCE = 70   # blended agreement + expected-move score (0-100)
+MIN_AGREEMENT = 0.70  # share of simulated paths finishing in the same direction
+MIN_MOVE_PCT = 0.50   # expected % move across the whole forecast horizon
+MIN_EDGE = 0.35       # expected move divided by a normal horizon-sized move
+MIN_RR = 1.30         # reward-to-risk at the 1.5x ATR stop
+
+# Used only to price the suggested contract (premium estimate), never for signals.
+RISK_FREE_RATE = float(os.environ.get("RISK_FREE_RATE", "0.045"))
+
+
+def build_signal(symbol: str, interval: str, model_name: str, samples: int,
+                 frame: pd.DataFrame | None = None) -> dict:
+    return build_signal_from(run_forecast(symbol, interval, model_name, samples, frame))
+
+
+def build_signal_from(fc: dict) -> dict:
+    symbol = fc["symbol"]
+    interval = fc["interval"]
+    last = fc["last_close"]
+    end = fc["forecast"][-1]
+    band = fc["band"][-1]
+    prob_up = fc["prob_up"]
+    exp_ret = (end["close"] / last - 1) * 100
+    atr = fc["atr_pct"]
+    noise = max(atr * math.sqrt(PRED_LEN), 0.05)
+    edge = exp_ret / noise  # signal-to-noise in horizon-sized moves
+    trend = fc["trend"]
+
+    bull = 100 * (0.7 * prob_up + 0.3 * (1 / (1 + math.exp(-edge * 1.8))))
+    bear = 100 - bull
+
+    # Which way the blended score leans, if it leans strongly enough to matter.
+    if bull >= MIN_CONFIDENCE:
+        side = "CALL"
+    elif bear >= MIN_CONFIDENCE:
+        side = "PUT"
+    else:
+        side = None
+
+    if side == "PUT":
+        confidence, agreement = bear, 1 - prob_up
+        move_ok, edge_ok, trend_ok = (
+            exp_ret <= -MIN_MOVE_PCT,
+            edge <= -MIN_EDGE,
+            trend == "down",
+        )
+    else:
+        confidence, agreement = bull, prob_up
+        move_ok, edge_ok, trend_ok = (
+            exp_ret >= MIN_MOVE_PCT,
+            edge >= MIN_EDGE,
+            trend == "up",
+        )
+
+    atr_abs = atr / 100 * last
+    if side == "CALL":
+        entry, stop = last, last - 1.5 * atr_abs
+        target = max(end["close"], last + 2.0 * atr_abs)
+    elif side == "PUT":
+        entry, stop = last, last + 1.5 * atr_abs
+        target = min(end["close"], last - 2.0 * atr_abs)
+    else:
+        entry, stop, target = last, last - 1.5 * atr_abs, last + 2.0 * atr_abs
+
+    risk = abs(entry - stop)
+    rr = abs(target - entry) / risk if risk else 0.0
+
+    checks = [
+        {"label": "Setup strength", "value": f"{confidence:.0f}", "need": f"{MIN_CONFIDENCE}+",
+         "pass": confidence >= MIN_CONFIDENCE},
+        {"label": "Paths agreeing", "value": f"{agreement * 100:.0f}%",
+         "need": f"{MIN_AGREEMENT * 100:.0f}%+", "pass": agreement >= MIN_AGREEMENT},
+        {"label": "Expected move", "value": f"{exp_ret:+.2f}%", "need": f"{MIN_MOVE_PCT:.1f}%+",
+         "pass": move_ok},
+        {"label": "Edge vs noise", "value": f"{edge:+.2f}×", "need": f"{MIN_EDGE:.2f}×+",
+         "pass": edge_ok},
+        {"label": "Trend", "value": trend, "need": "down" if side == "PUT" else "up",
+         "pass": trend_ok},
+        {"label": "Reward / risk", "value": f"{rr:.1f}×", "need": f"{MIN_RR:.1f}×+",
+         "pass": rr >= MIN_RR},
+    ]
+    action = side if (side is not None and all(c["pass"] for c in checks)) else "WAIT"
+
+    minutes = PRED_LEN * INTERVAL_MS[interval] // 60_000
+    now = datetime.now(timezone.utc)
+    horizon_end = now + timedelta(minutes=minutes)
+    expiry = pick_expiry(interval, now)
+    option = None
+    if action == "WAIT":
+        strike = None
+        contract = "No contract — no setup strong enough"
+        failing = [c for c in checks if not c["pass"]][:2]
+        missing = ", ".join(f"{c['label'].lower()} {c['value']} (needs {c['need']})" for c in failing)
+        plan = f"No trade — not strong enough: {missing}."
+    else:
+        strike = _nearest_strike(entry, _strike_step(last))
+        contract = f"{symbol} {strike:g} {'C' if action == 'CALL' else 'P'} · exp {expiry.strftime('%d %b')}"
+        plan = f"Buy a {action} when {symbol} is near {entry:,.2f}."
+        option = estimate_option(last, strike, expiry, interval, fc, action)
+
+    rationale = [
+        f"Model sees {exp_ret:+.2f}% over the next {PRED_LEN} {INTERVAL_LABEL[interval]} candles "
+        f"(close {end['close']:,.2f}).",
+        f"{prob_up * 100:.0f}% of simulated paths finished above the current price.",
+        f"Trend is {trend}; volatility is {atr:.2f}% per candle.",
+        f"Likely final close lands between {band['lo']:,.2f} and {band['hi']:,.2f}.",
+    ]
+
+    return {
+        "symbol": symbol,
+        "name": fc["name"],
+        "price": last,
+        "change_pct": fc["change_pct"],
+        "action": action,
+        "confidence": round(confidence) if action != "WAIT" else round(max(bull, bear)),
+        "checks": checks,
+        "entry": entry,
+        "target": target,
+        "stop": stop,
+        "rr": rr,
+        "strike": strike,
+        "expiry": expiry.isoformat(),
+        "expiry_label": expiry.strftime("%a %d %b %Y"),
+        "contract": contract,
+        "hold": _human_period(minutes),
+        "entry_time": now.isoformat(timespec="minutes"),
+        "exit_time": horizon_end.isoformat(timespec="minutes"),
+        "horizon_label": f"next {PRED_LEN} {INTERVAL_LABEL[interval]} candles",
+        "prob_up": prob_up,
+        "expected_change_pct": exp_ret,
+        "band_lo": band["lo"],
+        "band_hi": band["hi"],
+        "atr_pct": atr,
+        "trend": trend,
+        "engine": fc["engine"],
+        "plan": plan,
+        "rationale": rationale,
+        "option": option,
+    }
+
+
+# ---------------------------------------------------------------- backtest
+
+_backtests: dict[str, dict] = {}
+_backtest_lock = threading.Lock()
+MAX_BACKTEST_JOBS = 12
+
+_scans: dict[str, dict] = {}
+_scan_lock = threading.Lock()
+MAX_SCAN_JOBS = 6
+_current_scan: dict[str, str | None] = {"id": None}
+
+
+def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
+                      checkpoints: int, on_step=None) -> dict:
+    """Replay history: what would the app have called, and was it right?
+
+    Each window ends where the forecast window before it stopped, so the windows are
+    non-overlapping. Stops are checked before targets inside the same candle
+    (conservative), and the direction is scored on the real close PRED_LEN candles later.
+    """
+    df = fetch_candles(symbol, interval, min(MODELS[model_name][2], 1000))
+    min_history = 120
+    usable = max(1, (len(df) - min_history) // PRED_LEN - 1)
+    windows = max(1, min(checkpoints, usable))
+    trades: list[dict] = []
+    engine = None
+
+    for k in range(windows):
+        end = len(df) - PRED_LEN * (windows - k)
+        known = df.iloc[:end].reset_index(drop=True)
+        future = df.iloc[end:end + PRED_LEN].reset_index(drop=True)
+        if len(known) < min_history or len(future) < PRED_LEN:
+            continue
+        try:
+            fc = forecast_frame(known, symbol, interval, model_name, samples)
+            signal = build_signal_from(fc)
+        except Exception:  # a window that fails simply is not scored
+            continue
+        engine = fc["engine"]
+        entry = float(known["close"].iloc[-1])
+        actual_move = (float(future["close"].iloc[-1]) / entry - 1) * 100
+        row = {
+            "at": int(known["open_ms"].iloc[-1] // 1000),
+            "action": signal["action"],
+            "confidence": signal["confidence"],
+            "entry": round(entry, 4),
+            "target": round(signal["target"], 4),
+            "stop": round(signal["stop"], 4),
+            "predicted_move": round(signal["expected_change_pct"], 2),
+            "actual_move": round(actual_move, 2),
+            "outcome": "no trade",
+            "correct": None,
+            # Did the raw forecast point the right way, gates aside?
+            "lean_right": (signal["expected_change_pct"] > 0) == (actual_move > 0),
+        }
+        if signal["action"] in ("CALL", "PUT"):
+            side = signal["action"]
+            outcome = "expired"
+            exit_spot = float(future["close"].iloc[-1])
+            exit_ms = int(future["open_ms"].iloc[-1]) + INTERVAL_MS[interval]
+            for _, bar in future.iterrows():
+                hit = None
+                if side == "CALL":
+                    if float(bar["low"]) <= signal["stop"]:
+                        hit = "stop"
+                    elif float(bar["high"]) >= signal["target"]:
+                        hit = "target"
+                else:
+                    if float(bar["high"]) >= signal["stop"]:
+                        hit = "stop"
+                    elif float(bar["low"]) <= signal["target"]:
+                        hit = "target"
+                if hit:
+                    outcome = hit
+                    exit_spot = float(signal["stop"] if hit == "stop" else signal["target"])
+                    exit_ms = int(bar["open_ms"]) + INTERVAL_MS[interval]
+                    break
+            row["outcome"] = outcome
+            row["correct"] = actual_move > 0 if side == "CALL" else actual_move < 0
+
+            # Cash result of the suggested contract, priced with the same
+            # Black-Scholes estimate the app shows live (one contract = 100 shares).
+            entry_ms = int(known["open_ms"].iloc[-1]) + INTERVAL_MS[interval]
+            strike = _nearest_strike(entry, _strike_step(entry))
+            vol = implied_vol(fc, interval)
+            expiry_dt = _entry_expiry(entry_ms, interval)
+            kind = "C" if side == "CALL" else "P"
+            entry_premium = max(_option_value(entry, strike, expiry_dt, entry_ms, vol, kind), 0.01)
+            exit_premium = max(_option_value(exit_spot, strike, expiry_dt, exit_ms, vol, kind), 0.0)
+            # Greeks of the contract as it was entered, so a row can show what the
+            # exposure and the daily time cost looked like when the trade was taken.
+            years = max((expiry_dt - datetime.fromtimestamp(entry_ms / 1000, tz=timezone.utc)).total_seconds(), 0.0) / (365 * 86400)
+            g_delta, g_theta = option_greeks(entry, strike, years, RISK_FREE_RATE, vol, kind)
+            row.update({
+                "delta": round(g_delta, 3),
+                "theta_contract": round(g_theta * 100, 2),
+                "strike": strike,
+                "expiry": expiry_dt.date().isoformat(),
+                "iv_pct": round(vol * 100),
+                "entry_premium": round(entry_premium, 2),
+                "exit_premium": round(exit_premium, 2),
+                "contract_cost": round(entry_premium * 100, 2),
+                "pnl": round((exit_premium - entry_premium) * 100, 2),
+                "return_pct": round((exit_premium / entry_premium - 1) * 100, 1),
+                "exit_at": int(exit_ms // 1000),
+            })
+        trades.append(row)
+        if on_step:
+            on_step()
+
+    called = [t for t in trades if t["action"] in ("CALL", "PUT")]
+    calls = [t for t in called if t["action"] == "CALL"]
+    puts = [t for t in called if t["action"] == "PUT"]
+    leaned = [t for t in trades if abs(t["predicted_move"]) >= 0.05]
+    money = [t for t in called if t.get("pnl") is not None]
+    gains = [t for t in money if t["pnl"] > 0]
+
+    def rate(subset: list[dict]):
+        return round(100 * len([t for t in subset if t["correct"]]) / len(subset), 1) if subset else None
+
+    def avg(subset: list[dict], key: str):
+        return round(sum(t[key] for t in subset) / len(subset), 2) if subset else None
+
+    return {
+        "symbol": symbol,
+        "interval": interval,
+        "model": model_name,
+        "engine": engine or "unavailable",
+        "windows": len(trades),
+        "called": len(called),
+        "wait_windows": len(trades) - len(called),
+        "hit_rate": rate(called),
+        "targets": len([t for t in called if t["outcome"] == "target"]),
+        "stops": len([t for t in called if t["outcome"] == "stop"]),
+        "expired": len([t for t in called if t["outcome"] == "expired"]),
+        "calls": {"count": len(calls), "hit_rate": rate(calls)},
+        "puts": {"count": len(puts), "hit_rate": rate(puts)},
+        "forecast_hit_rate": round(100 * len([t for t in leaned if t["lean_right"]]) / len(leaned), 1)
+        if leaned else None,
+        "forecast_right": len([t for t in leaned if t["lean_right"]]),
+        "forecast_scored": len(leaned),
+        # Money, not just direction: one contract per signal, no commissions modelled.
+        "pnl_per_contract": round(sum(t["pnl"] for t in money), 2) if money else None,
+        "avg_return_pct": round(sum(t["return_pct"] for t in money) / len(money), 1) if money else None,
+        "profitable_trades": len(gains),
+        "losing_trades": len(money) - len(gains),
+        "best_trade_pnl": round(max(t["pnl"] for t in money), 2) if money else None,
+        "worst_trade_pnl": round(min(t["pnl"] for t in money), 2) if money else None,
+        "avg_contract_cost": round(sum(t["contract_cost"] for t in money) / len(money), 2) if money else None,
+        "avg_delta": avg(money, "delta"),
+        "avg_theta_contract": avg(money, "theta_contract"),
+        "avg_predicted_move": avg(called, "predicted_move"),
+        "avg_actual_move": avg(called, "actual_move"),
+        "base_rate": round(100 * len([t for t in trades if t["actual_move"] > 0]) / len(trades), 1)
+        if trades else None,
+        "horizon_candles": PRED_LEN,
+        "samples": samples,
+        "trades": trades,
+    }
+
+
+def start_backtest(symbol: str, interval: str, model_name: str, samples: int,
+                   checkpoints: int) -> str:
+    job_id = uuid.uuid4().hex[:12]
+    job: dict[str, Any] = {
+        "id": job_id,
+        "status": "running",
+        "done": 0,
+        "total": checkpoints,
+        "symbol": symbol,
+        "interval": interval,
+        "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    with _backtest_lock:
+        if any(j.get("status") == "running" for j in _backtests.values()):
+            raise HTTPException(429, "A backtest is already running — wait for it to finish.")
+        _backtests[job_id] = job
+        for old in list(_backtests)[:-MAX_BACKTEST_JOBS]:
+            _backtests.pop(old, None)
+
+    def bump() -> None:
+        job["done"] = min(job["done"] + 1, job["total"])
+
+    def worker() -> None:
+        try:
+            result = simulate_backtest(symbol, interval, model_name, samples, checkpoints, on_step=bump)
+            scoreboard.record(result)
+            job.update(status="done", result=result, done=result["windows"], total=result["windows"])
+        except HTTPException as exc:
+            job.update(status="error", error=exc.detail)
+        except Exception as exc:
+            job.update(status="error", error=str(exc))
+
+    threading.Thread(target=worker, name="backtest", daemon=True).start()
+    return job_id
+
+
+def start_scoreboard_run(interval: str, model_name: str, samples: int, checkpoints: int) -> str:
+    """Backtest every watchlist ticker in turn, recording each into the scoreboard."""
+    symbols = list(watchlist())
+    job_id = uuid.uuid4().hex[:12]
+    job: dict[str, Any] = {
+        "id": job_id,
+        "kind": "scoreboard",
+        "status": "running",
+        "done": 0,
+        "total": len(symbols),
+        "current": None,
+        "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    with _backtest_lock:
+        if any(j.get("status") == "running" for j in _backtests.values()):
+            raise HTTPException(429, "Something is already running — wait for it to finish.")
+        _backtests[job_id] = job
+        for old in list(_backtests)[:-MAX_BACKTEST_JOBS]:
+            _backtests.pop(old, None)
+
+    def worker() -> None:
+        errors: list[dict] = []
+        for symbol in symbols:
+            job["current"] = symbol
+            try:
+                scoreboard.record(simulate_backtest(symbol, interval, model_name, samples, checkpoints))
+            except Exception as exc:  # keep scoring the rest
+                errors.append({symbol: str(exc)[:160]})
+            job["done"] += 1
+        job.update(status="done", current=None, errors=errors, result={"scored": len(scoreboard.ranked())})
+
+    threading.Thread(target=worker, name="scoreboard", daemon=True).start()
+    return job_id
+
+
+# ---------------------------------------------------------------- API
+
+# What the background alert watcher runs. Override with environment variables.
+ALERT_INTERVAL = os.environ.get("ALERT_INTERVAL", "1h")
+ALERT_MODEL = os.environ.get("ALERT_MODEL", "mini")
+ALERT_SAMPLES = int(os.environ.get("ALERT_SAMPLES", "3"))
+ALERT_LIMIT = int(os.environ.get("ALERT_LIMIT", "0"))  # 0 = every ticker in the watchlist
+
+
+def _error_text(exc: Exception) -> str:
+    detail = getattr(exc, "detail", None)
+    return str(detail or exc)
+
+
+def scan_watchlist(interval: str, model: str, samples: int, limit: int) -> dict:
+    """Scan the watchlist and rank the best CALL / PUT ideas.
+
+    Downloads run in parallel and each worker forecasts its own ticker, so the
+    watchlist uses the whole machine instead of one ticker at a time. Every
+    ticker still gets the same number of sample paths and the same candles.
+    """
+    symbols = list(watchlist())
+    if limit:
+        symbols = symbols[:limit]
+    frame_limit = min(MODELS[model][2], 1000)
+
+    frames: dict[str, pd.DataFrame] = {}
+    failed: list[dict] = []
+    with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
+        futures = {pool.submit(fetch_candles_cached, s, interval, frame_limit): s for s in symbols}
+        for future in as_completed(futures):
+            symbol = futures[future]
+            try:
+                frames[symbol] = future.result()
+            except Exception as exc:  # one bad ticker must not kill the scan
+                failed.append({"symbol": symbol, "error": _error_text(exc)})
+
+    items: list[dict] = []
+    with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as pool:
+        futures = {pool.submit(build_signal, s, interval, model, samples, frames[s]): s for s in frames}
+        for future in as_completed(futures):
+            symbol = futures[future]
+            try:
+                items.append(future.result())
+            except Exception as exc:
+                failed.append({"symbol": symbol, "error": _error_text(exc)})
+
+    order = {"CALL": 0, "PUT": 0, "WAIT": 1}
+    items.sort(key=lambda s: (order.get(s["action"], 1), -s["confidence"]))
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "interval": interval,
+        "horizon_candles": PRED_LEN,
+        "engine": items[0]["engine"] if items else "unavailable",
+        "device": DEVICE,
+        "scanned": len(items) + len(failed),
+        "items": items,
+        "failed": failed,
+    }
+
+
+def start_scan(interval: str, model: str, samples: int, limit: int) -> str:
+    """Run a full watchlist scan in the background; returns a job id to poll."""
+    global _current_scan
+    with _scan_lock:
+        # Reuse an in-flight scan instead of starting a duplicate (saves CPU).
+        cur = _current_scan["id"]
+        if cur and _scans.get(cur, {}).get("status") == "running":
+            return cur
+        job_id = uuid.uuid4().hex[:12]
+        job: dict[str, Any] = {
+            "id": job_id,
+            "status": "running",
+            "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        _scans[job_id] = job
+        _current_scan["id"] = job_id
+        for old in list(_scans)[:-MAX_SCAN_JOBS]:
+            _scans.pop(old, None)
+
+    def worker() -> None:
+        try:
+            result = scan_watchlist(interval, model, samples, limit)
+            job.update(status="done", result=result)
+        except Exception as exc:
+            job.update(status="error", error=str(exc))
+
+    threading.Thread(target=worker, name="scan", daemon=True).start()
+    return job_id
+
+
+def background_scan() -> list[dict]:
+    """What the alert watcher runs on its timer."""
+    return scan_watchlist(ALERT_INTERVAL, ALERT_MODEL, ALERT_SAMPLES, ALERT_LIMIT)["items"]
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    alerts.start_watcher(background_scan, interval_min=alerts.INTERVAL_MIN)
+    yield
+
+
+app = FastAPI(title="Kronos stock signals", lifespan=lifespan)
+
+
+# ---------------------------------------------------------------- private access gate
+# The hosted preview is account-gated by Freebuff, which blocks phone access.
+# This optional token gate lets the owner open the app without signing in,
+# while keeping it closed to everyone else: requests need ?t=<token> (or a
+# cookie set by a previous visit). Set APP_ACCESS_TOKEN="" to disable it.
+import secrets as _secrets
+
+_ACCESS_TOKEN_FILE = alerts.STATE_DIR / "access_token.txt"
+
+def _load_access_token() -> str | None:
+    env = os.environ.get("APP_ACCESS_TOKEN")
+    if env is not None:
+        env = env.strip()
+        if env == "":
+            return None
+        return env
+    try:
+        tok = _ACCESS_TOKEN_FILE.read_text().strip()
+        if tok:
+            return tok
+    except Exception:
+        pass
+    tok = _secrets.token_urlsafe(24)
+    try:
+        _ACCESS_TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _ACCESS_TOKEN_FILE.write_text(tok)
+    except Exception:
+        pass
+    return tok
+
+ACCESS_TOKEN = _load_access_token()
+
+if ACCESS_TOKEN:
+    from starlette.middleware.base import BaseHTTPMiddleware
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    class _AccessGate(BaseHTTPMiddleware):
+        async def dispatch(self, request: Request, call_next):
+            if request.url.path.startswith("/static") or request.url.path == "/favicon.ico":
+                # static assets are harmless; gate the app shell + APIs instead
+                pass
+            token = request.cookies.get("tx_access") or request.query_params.get("t")
+            if token != ACCESS_TOKEN:
+                # allow health check unauthenticated so monitoring still works
+                if request.url.path == "/api/health":
+                    return await call_next(request)
+                return Response(
+                    "<html><body style='font-family:sans-serif;padding:2rem'>"
+                    "<h2>This app is private.</h2>"
+                    "<p>Open it with your personal link (it includes a secret token).</p>"
+                    "</body></html>",
+                    status_code=403,
+                    media_type="text/html",
+                )
+            response = await call_next(request)
+            # remember the token in a cookie so later requests don't need ?t=
+            if request.query_params.get("t") == ACCESS_TOKEN:
+                response.set_cookie("tx_access", ACCESS_TOKEN, max_age=60 * 60 * 24 * 365,
+                                    httponly=True, samesite="lax")
+            return response
+
+    app.add_middleware(_AccessGate)
+
+
+@app.get("/api/signals")
+def signals(
+    interval: str = Query("1h"),
+    model: str = Query("mini"),
+    samples: int = Query(5, ge=1, le=10),
+    limit: int = Query(0, ge=0, le=MAX_WATCHLIST),  # 0 = the whole watchlist
+):
+    if interval not in INTERVAL_MS or model not in MODELS:
+        raise HTTPException(400, "Unsupported interval or model.")
+    return scan_watchlist(interval, model, samples, limit)
+
+
+@app.post("/api/scan")
+def scan_start(
+    interval: str = Query("1h"),
+    model: str = Query("mini"),
+    samples: int = Query(5, ge=1, le=10),
+    limit: int = Query(0, ge=0, le=MAX_WATCHLIST),
+):
+    if interval not in INTERVAL_MS or model not in MODELS:
+        raise HTTPException(400, "Unsupported interval or model.")
+    job_id = start_scan(interval, model, samples, limit)
+    return {"job_id": job_id}
+
+
+@app.get("/api/scan/{job_id}")
+def scan_status(job_id: str):
+    job = _scans.get(job_id)
+    if not job:
+        raise HTTPException(404, "Unknown scan job.")
+    return job
+
+
+@app.get("/api/forecast")
+def forecast(
+    symbol: str = Query("NVDA"),
+    interval: str = Query("1h"),
+    model: str = Query("mini"),
+    samples: int = Query(5, ge=1, le=10),
+):
+    if symbol not in watchlist():
+        raise HTTPException(400, "Add this ticker to your watchlist first.")
+    if interval not in INTERVAL_MS or model not in MODELS:
+        raise HTTPException(400, "Unsupported interval or model.")
+    with _lock:
+        fc = run_forecast(symbol, interval, model, samples)
+        sig = build_signal(symbol, interval, model, samples)
+    fc = dict(fc)
+    fc["signal"] = sig
+    return fc
+
+
+class WatchAddBody(BaseModel):
+    symbol: str
+
+
+class BacktestBody(BaseModel):
+    symbol: str
+    interval: str = "1h"
+    model: str = "mini"
+    samples: int = 3
+    checkpoints: int = 12
+
+
+class ScoreBody(BaseModel):
+    interval: str = "1d"
+    model: str = "mini"
+    samples: int = 2
+    windows: int = 8
+
+
+class SettingsBody(BaseModel):
+    expiry: str
+
+
+@app.get("/api/settings")
+def settings_view():
+    current = load_settings()["expiry"]
+    return {
+        "expiry": current,
+        "options": [
+            {"key": key, "extra_days": days, "selected": key == current}
+            for key, days in EXPIRY_OPTIONS.items()
+        ],
+    }
+
+
+@app.post("/api/settings")
+def settings_update(body: SettingsBody):
+    if body.expiry not in EXPIRY_OPTIONS:
+        raise HTTPException(400, f"Expiry must be one of {', '.join(EXPIRY_OPTIONS)}.")
+    return {"expiry": save_settings(body.expiry)["expiry"]}
+
+
+@app.get("/api/scoreboard")
+def scoreboard_view():
+    rows = scoreboard.ranked()
+    return {
+        "rows": rows,
+        "count": len(rows),
+        "updated_at": scoreboard.updated_at(),
+        "criteria": {
+            "keep": scoreboard.KEEP_RAW,
+            "drop": scoreboard.DROP_RAW,
+            "min_windows": scoreboard.MIN_WINDOWS,
+        },
+    }
+
+
+@app.post("/api/scoreboard/run")
+def scoreboard_run(body: ScoreBody):
+    if body.interval not in INTERVAL_MS or body.model not in MODELS:
+        raise HTTPException(400, "Unsupported interval or model.")
+    if not 1 <= body.samples <= 10 or not 1 <= body.windows <= 30:
+        raise HTTPException(400, "Use 1-10 samples and 1-30 windows.")
+    return {"job": start_scoreboard_run(body.interval, body.model, body.samples, body.windows)}
+
+
+@app.post("/api/backtest")
+def backtest_start(body: BacktestBody):
+    symbol = body.symbol.strip().upper()
+    if symbol not in watchlist():
+        raise HTTPException(400, "Add this ticker to your watchlist first.")
+    if body.interval not in INTERVAL_MS or body.model not in MODELS:
+        raise HTTPException(400, "Unsupported interval or model.")
+    if not 1 <= body.samples <= 10 or not 1 <= body.checkpoints <= 30:
+        raise HTTPException(400, "Use 1-10 samples and 1-30 windows.")
+    return {"job": start_backtest(symbol, body.interval, body.model, body.samples, body.checkpoints)}
+
+
+@app.get("/api/backtest/{job_id}")
+def backtest_status(job_id: str):
+    job = _backtests.get(job_id)
+    if not job:
+        raise HTTPException(404, "Unknown backtest job (it may have expired).")
+    return job
+
+
+class SubscribeBody(BaseModel):
+    subscription: dict[str, Any]
+
+
+@app.get("/api/watchlist")
+def get_watchlist():
+    items = watchlist()
+    return {
+        "items": [{"symbol": s, "name": n} for s, n in items.items()],
+        "count": len(items),
+        "max": MAX_WATCHLIST,
+    }
+
+
+@app.post("/api/watchlist")
+def add_watchlist(body: WatchAddBody):
+    symbol = body.symbol.strip().upper()
+    info = lookup_symbol(symbol)  # raises 404 when Yahoo has no such ticker
+    with _watchlist_lock:
+        items = dict(watchlist())
+        if symbol in items:
+            raise HTTPException(400, f"{symbol} is already in your watchlist.")
+        if len(items) >= MAX_WATCHLIST:
+            raise HTTPException(400, f"Your watchlist is full at {MAX_WATCHLIST} tickers. Remove one first.")
+        items[symbol] = info["name"]
+        set_watchlist(items)
+    return {"ok": True, "symbol": symbol, "name": info["name"], "count": len(items)}
+
+
+@app.delete("/api/watchlist/{symbol}")
+def remove_watchlist(symbol: str):
+    symbol = symbol.strip().upper()
+    with _watchlist_lock:
+        items = dict(watchlist())
+        if symbol not in items:
+            raise HTTPException(404, f"{symbol} is not in your watchlist.")
+        if len(items) == 1:
+            raise HTTPException(400, "Keep at least one ticker in the watchlist.")
+        items.pop(symbol)
+        set_watchlist(items)
+    return {"ok": True, "removed": symbol, "count": len(items)}
+
+
+@app.get("/api/alerts")
+def alerts_status():
+    keys = alerts.ensure_vapid()
+    meta = alerts.load_meta()
+    return {
+        "public_key": keys["public_key"],
+        "subscribers": len(alerts.load_subs()),
+        "interval_minutes": alerts.INTERVAL_MIN,
+        "watched": f"{ALERT_MODEL} · {ALERT_INTERVAL} · {ALERT_LIMIT} stocks",
+        "last_scan": meta.get("last_scan"),
+        "recent": alerts.load_events()[:20],
+    }
+
+
+@app.post("/api/alerts/subscribe")
+def alerts_subscribe(body: SubscribeBody):
+    sub = body.subscription
+    if not sub.get("endpoint") or not sub.get("keys"):
+        raise HTTPException(400, "Subscription needs an endpoint and keys.")
+    return {"ok": True, "subscribers": alerts.add_subscription(sub)}
+
+
+@app.post("/api/alerts/unsubscribe")
+def alerts_unsubscribe(payload: dict = Body(...)):
+    removed = alerts.remove_subscription(str(payload.get("endpoint", "")))
+    return {"ok": True, "removed": removed, "subscribers": len(alerts.load_subs())}
+
+
+@app.post("/api/alerts/test")
+def alerts_test():
+    subs = alerts.load_subs()
+    if not subs:
+        raise HTTPException(400, "Turn alerts on for this device first.")
+    payload = {
+        "title": "Test alert",
+        "body": "Push notifications are working.",
+        "url": "/",
+        "tag": "kronos-test",
+    }
+    return {"ok": True, "results": alerts.send_push(subs, payload)}
+
+
+@app.post("/api/alerts/check")
+def alerts_check():
+    """Scan right now, alert any signal that just changed, and push it out."""
+    return alerts.run_check(background_scan)
+
+
+@app.get("/api/health")
+def health():
+    return {
+        "ok": True,
+        "engine": f"Kronos-{DEVICE}" if KRONOS_OK else "statistical",
+        "kronos": KRONOS_OK,
+        "device": DEVICE,
+        "models": list(MODELS),
+        "note": KRONOS_ERROR,
+        "tickers": list(watchlist()),
+    }
+
+
+@app.get("/sw.js")
+def service_worker():
+    return FileResponse(ROOT / "static" / "sw.js", media_type="application/javascript")
+
+
+@app.get("/")
+def index():
+    return FileResponse(ROOT / "static" / "index.html")
+
+
+app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")

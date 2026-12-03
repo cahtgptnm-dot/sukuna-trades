@@ -1,0 +1,9 @@
+# Render (free, 512 MB) build: no PyTorch. The Kronos forecast runs through the
+# ONNX graphs in lite/ via onnxruntime, which is ~15x lighter than torch.
+fastapi>=0.110
+uvicorn>=0.29
+requests>=2.31
+numpy>=1.24
+pandas>=2.0
+onnxruntime>=1.17
+pywebpush>=2.0
