@@ -10,12 +10,13 @@ The four ONNX graphs in ``lite/`` are exported from the official
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-MODEL_DIR = Path(__file__).parent / "lite"
+MODEL_DIR = Path(os.environ.get("LITE_MODEL_DIR") or (Path(__file__).parent / "lite"))
 FILES = ("enc.onnx", "dec.onnx", "s1.onnx", "s2.onnx")
 
 PRICE_COLS = ["open", "high", "low", "close"]
@@ -85,6 +86,8 @@ def _time_stamps(timestamps) -> np.ndarray:
 class LitePredictor:
     """Drop-in replacement for ``KronosPredictor`` with the same ``predict`` API."""
 
+    supports_paths = True  # predict(..., return_paths=True) hands back every sample path
+
     def __init__(self, max_context: int = 2048, clip: float = 5.0, threads: int = 1):
         import onnxruntime as ort
 
@@ -143,7 +146,15 @@ class LitePredictor:
         top_p: float = 0.9,
         sample_count: int = 1,
         verbose: bool = False,
-    ) -> pd.DataFrame:
+        return_paths: bool = False,
+    ) -> "pd.DataFrame | np.ndarray":
+        """Forecast ``pred_len`` candles ahead.
+
+        All ``sample_count`` paths run in one batched graph pass, which is what
+        makes a whole-watchlist scan affordable. With ``return_paths`` the raw
+        ``(sample_count, pred_len, 6)`` paths come back instead of their mean,
+        so callers keep the same probability/percentile maths as before.
+        """
         if not isinstance(df, pd.DataFrame):
             raise ValueError("Input must be a pandas DataFrame.")
         if not all(col in df.columns for col in PRICE_COLS):
@@ -231,6 +242,7 @@ class LitePredictor:
             full_pre[:, context_start:total_len], full_post[:, context_start:total_len]
         )
         z = z.reshape(batch, -1, z.shape[-1])[:, -pred_len:, :]
-        preds = z.mean(axis=0)
-        preds = preds * (x_std + 1e-5) + x_mean
-        return pd.DataFrame(preds, columns=cols, index=y_timestamp)
+        z = z * (x_std + 1e-5) + x_mean  # (batch, pred_len, 6) in price units
+        if return_paths:
+            return z
+        return pd.DataFrame(z.mean(axis=0), columns=cols, index=y_timestamp)

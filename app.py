@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 import pandas as pd
 import requests
-from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -45,6 +45,9 @@ MODELS = {
     "small": ("NeoQuasar/Kronos-small", "NeoQuasar/Kronos-Tokenizer-base", 512),
     "base": ("NeoQuasar/Kronos-base", "NeoQuasar/Kronos-Tokenizer-base", 512),
 }
+# Candles of history fed to the model per forecast. Cost per generated candle grows
+# with this, and Kronos sets its own reference window well below the 2048 context.
+LOOKBACK = max(64, int(os.environ.get("LOOKBACK", "512")))
 INTERVAL_MS = {"5m": 300_000, "15m": 900_000, "1h": 3_600_000, "1d": 86_400_000}
 RANGES = {"5m": "5d", "15m": "1mo", "1h": "3mo", "1d": "2y"}
 INTERVAL_LABEL = {"5m": "5 minutes", "15m": "15 minutes", "1h": "1 hour", "1d": "1 day"}
@@ -336,7 +339,7 @@ def fetch_candles_cached(symbol: str, interval: str, limit: int) -> pd.DataFrame
 def run_forecast(symbol: str, interval: str, model_name: str, samples: int,
                  frame: pd.DataFrame | None = None) -> dict:
     max_ctx = MODELS[model_name][2]
-    df = frame if frame is not None else fetch_candles_cached(symbol, interval, min(max_ctx, 1000))
+    df = frame if frame is not None else fetch_candles_cached(symbol, interval, min(max_ctx, LOOKBACK))
     last_ms = int(df["open_ms"].iloc[-1])
     cache_key = (symbol, interval, model_name, samples, last_ms)
     cached = _cache.get(cache_key)
@@ -363,20 +366,34 @@ def forecast_frame(df: pd.DataFrame, symbol: str, interval: str, model_name: str
                 x_ts = pd.Series(pd.to_datetime(df["open_ms"], unit="ms"))
                 future_ms = [last_ms + step * (i + 1) for i in range(PRED_LEN)]
                 y_ts = pd.Series(pd.to_datetime(future_ms, unit="ms"))
-                runs = []
-                for _ in range(samples):
-                    pred = predictor.predict(
+                if getattr(predictor, "supports_paths", False):
+                    # All sample paths in one batched pass: same maths, far less overhead.
+                    paths = predictor.predict(
                         df=df[COLS],
                         x_timestamp=x_ts,
                         y_timestamp=y_ts,
                         pred_len=PRED_LEN,
                         T=1.0,
                         top_p=0.9,
-                        sample_count=1,
-                        verbose=False,
+                        sample_count=samples,
+                        return_paths=True,
                     )
-                    runs.append(pred[["open", "high", "low", "close"]].to_numpy(dtype=float))
-                stack = np.stack(runs)
+                    stack = np.asarray(paths)[:, :, :4]
+                else:
+                    runs = []
+                    for _ in range(samples):
+                        pred = predictor.predict(
+                            df=df[COLS],
+                            x_timestamp=x_ts,
+                            y_timestamp=y_ts,
+                            pred_len=PRED_LEN,
+                            T=1.0,
+                            top_p=0.9,
+                            sample_count=1,
+                            verbose=False,
+                        )
+                        runs.append(pred[["open", "high", "low", "close"]].to_numpy(dtype=float))
+                    stack = np.stack(runs)
         except Exception:  # model weights missing / OOM: still give an answer
             stack = statistical_paths(df, samples)
             engine = "statistical (Kronos failed)"
@@ -800,7 +817,7 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
     non-overlapping. Stops are checked before targets inside the same candle
     (conservative), and the direction is scored on the real close PRED_LEN candles later.
     """
-    df = fetch_candles(symbol, interval, min(MODELS[model_name][2], 1000))
+    df = fetch_candles(symbol, interval, min(MODELS[model_name][2], LOOKBACK))
     min_history = 120
     usable = max(1, (len(df) - min_history) // PRED_LEN - 1)
     windows = max(1, min(checkpoints, usable))
@@ -1036,7 +1053,7 @@ def scan_watchlist(interval: str, model: str, samples: int, limit: int) -> dict:
     symbols = list(watchlist())
     if limit:
         symbols = symbols[:limit]
-    frame_limit = min(MODELS[model][2], 1000)
+    frame_limit = min(MODELS[model][2], LOOKBACK)
 
     frames: dict[str, pd.DataFrame] = {}
     failed: list[dict] = []
@@ -1425,7 +1442,11 @@ def alerts_check():
 
 
 @app.get("/api/health")
-def health():
+def health(request: Request):
+    """Uptime probe. Always answers, but only the key holder sees the details."""
+    token = request.cookies.get("tx_access") or request.query_params.get("t")
+    if ACCESS_TOKEN and token != ACCESS_TOKEN:
+        return {"ok": True, "kronos": KRONOS_OK}
     return {
         "ok": True,
         "engine": f"Kronos-{DEVICE}" if KRONOS_OK else "statistical",
