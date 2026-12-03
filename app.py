@@ -1032,6 +1032,7 @@ def scan_watchlist(interval: str, model: str, samples: int, limit: int) -> dict:
 
     frames: dict[str, pd.DataFrame] = {}
     failed: list[dict] = []
+    _t_phase = _time.time()
     with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
         futures = {pool.submit(fetch_candles_cached, s, interval, frame_limit): s for s in symbols}
         for future in as_completed(futures):
@@ -1040,16 +1041,20 @@ def scan_watchlist(interval: str, model: str, samples: int, limit: int) -> dict:
                 frames[symbol] = future.result()
             except Exception as exc:  # one bad ticker must not kill the scan
                 failed.append({"symbol": symbol, "error": _error_text(exc)})
+    print(f"[scan] fetch {len(frames)} ok / {len(failed)} failed in {_time.time() - _t_phase:.1f}s", flush=True)
 
     items: list[dict] = []
     with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as pool:
         futures = {pool.submit(build_signal, s, interval, model, samples, frames[s]): s for s in frames}
         for future in as_completed(futures):
             symbol = futures[future]
+            _t_one = _time.time()
             try:
                 items.append(future.result())
             except Exception as exc:
                 failed.append({"symbol": symbol, "error": _error_text(exc)})
+            print(f"[scan] {symbol} signal in {_time.time() - _t_one:.1f}s", flush=True)
+    print(f"[scan] total {_time.time() - _t_phase:.1f}s", flush=True)
 
     order = {"CALL": 0, "PUT": 0, "WAIT": 1}
     items.sort(key=lambda s: (order.get(s["action"], 1), -s["confidence"]))
