@@ -83,6 +83,9 @@ MODEL_THREADS = max(1, int(os.environ.get("MODEL_THREADS", "1")))
 SCAN_WORKERS = max(1, int(os.environ.get("SCAN_WORKERS", "4")))
 FETCH_WORKERS = max(1, int(os.environ.get("FETCH_WORKERS", "4")))
 CANDLE_TTL_SEC = float(os.environ.get("CANDLE_TTL_SEC", "120"))
+# How long a finished scan is served again instead of recomputed. A full scan
+# costs minutes on a 1-core free host, so reopening the app shows the last one.
+SCAN_CACHE_SEC = float(os.environ.get("SCAN_CACHE_SEC", "600"))
 WATCHLIST_PATH = alerts.STATE_DIR / "watchlist.json"
 
 YAHOO_HOSTS = ["https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com"]
@@ -1065,16 +1068,24 @@ def scan_watchlist(interval: str, model: str, samples: int, limit: int) -> dict:
 def start_scan(interval: str, model: str, samples: int, limit: int) -> str:
     """Run a full watchlist scan in the background; returns a job id to poll."""
     global _current_scan
+    sig = f"{interval}|{model}|{samples}|{limit}"
     with _scan_lock:
         # Reuse an in-flight scan instead of starting a duplicate (saves CPU).
         cur = _current_scan["id"]
         if cur and _scans.get(cur, {}).get("status") == "running":
             return cur
+        # Serve a recent finished scan for the same settings: tiny host, long scans.
+        for jid in reversed(list(_scans)):
+            old = _scans.get(jid) or {}
+            if old.get("status") == "done" and old.get("sig") == sig:
+                if _time.time() - old.get("finished_at", 0.0) <= SCAN_CACHE_SEC:
+                    return jid
         job_id = uuid.uuid4().hex[:12]
         job: dict[str, Any] = {
             "id": job_id,
             "status": "running",
             "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "sig": sig,
         }
         _scans[job_id] = job
         _current_scan["id"] = job_id
@@ -1084,7 +1095,7 @@ def start_scan(interval: str, model: str, samples: int, limit: int) -> str:
     def worker() -> None:
         try:
             result = scan_watchlist(interval, model, samples, limit)
-            job.update(status="done", result=result)
+            job.update(status="done", result=result, finished_at=_time.time())
         except Exception as exc:
             job.update(status="error", error=str(exc))
 
